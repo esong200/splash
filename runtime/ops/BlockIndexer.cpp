@@ -60,6 +60,17 @@ BlockIndexerTreeParams treeParams(const IndexerTreeRows &rows) {
 
 } // namespace
 
+bool BlockIndexer::addDenseKeys(metal::CommandGraph &graph, const Linear &linear, metal::MetalBuffer input,
+                                const Projection &key, metal::MetalBuffer keys, uint32_t rows) {
+  const auto &segments = key.blocks().segments;
+  if (segments.size() != 1 || key.outputSize != BLOCK_INDEXER_DIMENSION) return false;
+  const QuantizedSegment &w = segments.front();
+  if (!w.isFloat() || w.quantizedRows() || w.outputSize != key.outputSize) return false;
+  addGgufFloat(graph, std::move(input), w, std::move(keys), rows, key.outputSize, 0, FloatOutput::BFloat16,
+               linear.ggufFloatTile(rows, key.outputSize, w.formatId));
+  return true;
+}
+
 void BlockIndexer::addProject(metal::CommandGraph &graph, metal::MetalBuffer query, metal::MetalBuffer key,
                               const NormWeights &queryNorm, metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
                               metal::MetalBuffer queries, metal::MetalBuffer keys, metal::MetalBuffer layout,

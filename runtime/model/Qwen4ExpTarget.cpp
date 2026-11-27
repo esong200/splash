@@ -30,7 +30,7 @@ ops::NgramShape ngramShape(const QwenTargetGeometry &g) {
 // width: in one dispatch when the two take the same tile.
 void addIndexerProjections(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                            const Qwen4IndexerWeights &indexer, metal::MetalBuffer query, metal::MetalBuffer key,
-                           uint32_t rows, ops::AneQsaQuery *ane = nullptr) {
+                           uint32_t rows, ops::AneQsaQuery *ane) {
   const auto projection = [&](const ops::Projection &weights, metal::MetalBuffer output) {
     const auto &segments = weights.blocks().segments;
     if (segments.size() != 1 || !segments.front().isFloat())
@@ -50,16 +50,13 @@ void addIndexerProjections(metal::CommandGraph &graph, const ops::Linear &linear
 bool addIndexerKeyProjection(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                              const Qwen4IndexerWeights &indexer, metal::MetalBuffer fp32Key,
                              metal::MetalBuffer bf16Keys, uint32_t rows) {
+  if (ops::BlockIndexer::addDenseKeys(graph, linear, input, indexer.key, std::move(bf16Keys), rows))
+    return true;
   const auto &segments = indexer.key.blocks().segments;
   if (segments.size() != 1 || !segments.front().isFloat())
     throw std::invalid_argument("the QSA indexer projections are single float segments");
   const ops::QuantizedSegment &segment = segments.front();
   const ops::FloatTile tile = linear.ggufFloatTile(rows, indexer.key.outputSize, segment.formatId);
-  if (!segment.quantizedRows()) {
-    ops::addGgufFloat(graph, std::move(input), segment, std::move(bf16Keys), rows, indexer.key.outputSize, 0,
-                      ops::FloatOutput::BFloat16, tile);
-    return true;
-  }
   ops::addGgufFloat(graph, std::move(input), segment, std::move(fp32Key), rows, indexer.key.outputSize, 0,
                     ops::FloatOutput::Float32, tile);
   return false;
@@ -382,6 +379,27 @@ metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
   return step.buffers.hidden[1];
 }
 
+void Qwen4ExpTarget::addQsaProjections(PrefillStep &step, const Qwen4IndexerWeights &indexer,
+                                       const metal::MetalBuffer &keys, const ops::LayoutRows &layout, bool sparse) const {
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  const Qwen4Scratch &h = step.scratch;
+  const ops::Linear &linear = this->linear(step);
+  const uint32_t keyWidth = geometry_.indexerHeadDimension, queryWidth = geometry_.indexerHeads * keyWidth;
+  if (!sparse) {
+    if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, keys, step.rows))
+      ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth),
+                                        keys, b.laneRows, layout);
+    return;
+  }
+  addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows,
+                        step.decode ? nullptr : aneQuery_.get());
+  ops::BlockIndexer::addProject(step.graph, rowsOf<float>(h.indexerQuery, 0, step.rows, queryWidth),
+                                rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), indexer.queryNorm,
+                                rowsOf<float>(b.ropeCos, 0, step.rows, geometry_.rotaryPairs),
+                                rowsOf<float>(b.ropeSin, 0, step.rows, geometry_.rotaryPairs),
+                                rowsOf<uint16_t>(h.qsaQueries, 0, step.rows, queryWidth), keys, b.laneRows, layout);
+}
+
 // The indexer projects every sequence's rows in one dispatch, by the chunk's
 // layout; then each sequence's QSA is a dispatch of one: it pools the blocks
 // its rows complete and keeps the keys of the block they leave open, and
@@ -392,41 +410,22 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
                                                                 const Qwen4IndexerWeights &indexer) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Qwen4Scratch &h = step.scratch;
-  const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.attentionLayer, topBlocks = weights_.layout.indexerTopBlocks;
   const uint32_t keyWidth = geometry_.indexerHeadDimension, queryWidth = geometry_.indexerHeads * keyWidth;
   const auto u16Rows = [&](const metal::MetalBuffer &buffer, const QwenTargetPrefillSequence &sequence,
                            uint32_t width) {
     return rowsOf<uint16_t>(buffer, sequence.rowBegin, sequence.rows, width);
   };
-  // A sequence's rows are the whole of the views of them each dispatch takes.
-  const auto qsaRows = [&](const QwenTargetPrefillSequence &sequence) {
-    return ops::IndexerSequence{sequence.rows,
-                                static_cast<uint32_t>(sequence.chunk.committed_tokens),
-                                sequence.indexTable,
-                                step.indexOffsets[layer],
-                                topBlocks,
-                                h.maskWords,
-                                h.scoreStride};
+  const auto firstPosition = [](const QwenTargetPrefillSequence &sequence) {
+    return static_cast<uint32_t>(sequence.chunk.committed_tokens);
   };
-  bool sparse = false;
-  for (const QwenTargetPrefillSequence &sequence : step.sequences)
-    sparse =
-        sparse || ops::BlockIndexer::sparse(static_cast<uint32_t>(sequence.chunk.committed_tokens), sequence.rows, topBlocks);
-  const metal::MetalBuffer allKeys = rowsOf<uint16_t>(h.qsaKeys, 0, step.rows, keyWidth);
-  if (sparse) {
-    addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows,
-                          aneQuery_.get());
-    ops::BlockIndexer::addProject(step.graph, rowsOf<float>(h.indexerQuery, 0, step.rows, queryWidth),
-                                  rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), indexer.queryNorm,
-                                  rowsOf<float>(b.ropeCos, 0, step.rows, geometry_.rotaryPairs),
-                                  rowsOf<float>(b.ropeSin, 0, step.rows, geometry_.rotaryPairs),
-                                  rowsOf<uint16_t>(h.qsaQueries, 0, step.rows, queryWidth), allKeys, b.laneRows,
-                                  promptRows(step.sequences, step.rows));
-  } else if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, allKeys, step.rows)) {
-    ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), allKeys,
-                                      b.laneRows, promptRows(step.sequences, step.rows));
-  }
+  const auto sparse = [&](const QwenTargetPrefillSequence &sequence) {
+    return ops::BlockIndexer::sparse(firstPosition(sequence), sequence.rows, topBlocks);
+  };
+  // No row scores a query until its sequence has more complete blocks than
+  // it keeps. The raw keys still feed pooling, pending state and checkpoints.
+  addQsaProjections(step, indexer, rowsOf<uint16_t>(h.qsaKeys, 0, step.rows, keyWidth),
+                    promptRows(step.sequences, step.rows), std::ranges::any_of(step.sequences, sparse));
   std::vector<ops::AttentionBlocks> blocks(step.sequences.size());
   std::vector<ops::BlockListRows> sparseRows;
   uint32_t lists = 0;
@@ -434,7 +433,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
     const QwenTargetPrefillSequence &sequence = step.sequences[index];
     const metal::MetalBuffer keys = u16Rows(h.qsaKeys, sequence, keyWidth);
     const metal::MetalBuffer pending = steps_.qsaPending(sequence.auxiliaryIn, layer);
-    const ops::IndexerSequence rows = qsaRows(sequence);
+    const ops::IndexerSequence rows{sequence.rows, firstPosition(sequence), sequence.indexTable, step.indexOffsets[layer],
+                                    topBlocks, h.maskWords, h.scoreStride};
     ops::BlockIndexer::addPool(step.graph, {step.blocks[index].records, step.blocks[index].count, keys, pending},
                                indexer.keyNorm, b.ropeInverseFrequencies, geometry_.ropeScaling.attentionFactor(),
                                rows);
@@ -443,7 +443,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
     for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
       ops::BlockIndexer::addPending(step.graph, keys, pending, steps_.qsaPending(capture.auxiliary, layer),
                                     rows.firstPosition, capture.row);
-    if (!ops::BlockIndexer::sparse(rows.firstPosition, sequence.rows, topBlocks)) continue;
+    if (!sparse(sequence)) continue;
     ops::BlockIndexer::addSelect(step.graph, u16Rows(h.qsaQueries, sequence, queryWidth), h.qsaScores, h.scoreRows,
                                  rowsOf<uint32_t>(h.qsaMask, sequence.rowBegin, sequence.rows, h.maskWords), rows);
     blocks[index] = {h.qsaLists, h.qsaListCounts, h.listStride, lists};
@@ -490,7 +490,6 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   const QwenTargetPrefillBuffers &b = step.buffers;
   const QwenTargetDecodeBuffers &d = *step.decode;
   const Qwen4Scratch &h = step.scratch;
-  const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.attentionLayer, topBlocks = weights_.layout.indexerTopBlocks;
   const uint32_t keyWidth = geometry_.indexerHeadDimension, queryWidth = geometry_.indexerHeads * keyWidth;
   const uint32_t lanes = d.step.lanes, laneCap = d.step.laneCap;
@@ -518,17 +517,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   const metal::MetalBuffer blockKeys = rowsOf<uint16_t>(h.qsaBlockKeys, layer * h.keyLayerRows, step.rows, keyWidth);
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> pending;
   for (uint32_t lane = 0; lane < lanes; ++lane) pending[lane] = steps_.qsaPending(step.sequences[lane].auxiliaryIn, layer);
-  if (sparse) {
-    addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows);
-    ops::BlockIndexer::addProject(step.graph, rowsOf<float>(h.indexerQuery, 0, step.rows, queryWidth),
-                                  rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), indexer.queryNorm,
-                                  rowsOf<float>(b.ropeCos, 0, step.rows, geometry_.rotaryPairs),
-                                  rowsOf<float>(b.ropeSin, 0, step.rows, geometry_.rotaryPairs), queries, keys,
-                                  b.laneRows, {lanes, step.rows, laneCap});
-  } else if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, keys, step.rows)) {
-    ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), keys, b.laneRows,
-                                      {lanes, step.rows, laneCap});
-  }
+  addQsaProjections(step, indexer, keys, {lanes, step.rows, laneCap}, sparse);
   ops::BlockIndexer::addTreePool(step.graph,
                                  {step.laneBlocks.records, std::span(step.laneBlocks.counts).first(lanes),
                                   step.laneBlocks.laneRecords, keys, std::span(pending).first(lanes)},
