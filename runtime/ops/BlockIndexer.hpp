@@ -8,6 +8,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/BlockIndexer.h"
 #include "ops/LaneRows.hpp"
+#include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
@@ -122,6 +123,11 @@ struct BlockIndexer final {
   [[nodiscard]] static bool sparse(uint32_t firstPosition, uint32_t rows, uint32_t topBlocks) noexcept {
     return completeBlocks(firstPosition, rows) > topBlocks;
   }
+  // Before any sequence needs sparse selection only its raw keys are used.
+  // Float-row projection kernels can store the same fp32 sum directly as
+  // bf16, the conversion normally made by addProject's key head.
+  [[nodiscard]] static bool addDenseKeys(metal::CommandGraph &graph, const Linear &linear, metal::MetalBuffer input,
+                                         const Projection &key, metal::MetalBuffer keys, uint32_t rows);
   // The indexer's query heads of a command's sequences' rows (a prompt
   // chunk's sequences, or a verify step's lanes) as its layout holds them
   // (`layout`, a SplashLaneRows a sequence, of `rows`), normalized and
