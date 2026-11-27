@@ -143,8 +143,8 @@ struct ServeSettingsTests {
         #expect(text.serveArguments(model: "a/b") == ["serve", "--model", "a/b", "--port", "8000", "--offline",
                                                       "--language-only", "--max-cache-disk", "0"])
         // A start recalibrates the Neural Engine where asked while it is on, never while it is off.
-        var ane = ServeSettings(values: ["--recalibrate-ane": "true"])
-        #expect(ane.serveArguments(model: "a/b").last == "--recalibrate-ane")
+        var ane = ServeSettings(values: ["--recalibrate-ane": "true", "--flash-ane-indexer": "true"])
+        #expect(ane.serveArguments(model: "a/b").suffix(2) == ["--flash-ane-indexer", "--recalibrate-ane"])
         ane["--disable-ane"] = "true"
         #expect(ane.serveArguments(model: "a/b") == ServeSettings(values: ["--disable-ane": "true"]).serveArguments(model: "a/b"))
     }
@@ -159,6 +159,7 @@ struct ServeSettingsTests {
             ["--cache-dir", "Needs Keep after stopping on. \(ssd)"],
             ["--announce-served-name", "Needs a served model name."],
             ["--max-image-pixels", "Needs the model’s vision (Text only off)."],
+            ["--flash-ane-indexer", "Needs Neural Engine for long prompts on."],
             ["--recalibrate-ane", "Needs Neural Engine for long prompts on."],
         ])
         // Only what it lacks.
@@ -171,15 +172,15 @@ struct ServeSettingsTests {
     /// Flint's options, as the runtime reports its family: no vision, recurrent state, PLE table,
     /// sparse KV, Neural Engine or thinking switch.
     static let flint = ModelFamily(unusable: ["--language-only", "--state-format", "--cached-states", "--ple-memory", "--sparse-kv-memory",
-                                              "--disable-ane", "--recalibrate-ane", "--max-image-pixels", "--default-reasoning-effort",
+                                              "--disable-ane", "--flash-ane-indexer", "--recalibrate-ane", "--max-image-pixels", "--default-reasoning-effort",
                                               "--strict-thinking"],
                                    contextTokens: 262_144, maxContextTokens: 262_144)
-    static let moe = ModelFamily(unusable: ["--ple-memory", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane"],
+    static let moe = ModelFamily(unusable: ["--ple-memory", "--sparse-kv-memory", "--disable-ane", "--flash-ane-indexer", "--recalibrate-ane"],
                                  contextTokens: 262_144, maxContextTokens: 1_010_000)
     /// Inkling 2's options, as the runtime reports its family: no recurrent state, PLE table,
     /// sparse KV, Neural Engine or thinking switch.
     static let inkling = ModelFamily(unusable: ["--state-format", "--cached-states", "--ple-memory", "--sparse-kv-memory",
-                                                "--disable-ane", "--recalibrate-ane", "--strict-thinking"],
+                                                "--disable-ane", "--flash-ane-indexer", "--recalibrate-ane", "--strict-thinking"],
                                      contextTokens: 1_010_000, maxContextTokens: 1_010_000)
 
     /// One thinking end text serves every model: its `</think>` stands for the close of a model
@@ -224,9 +225,9 @@ struct ServeSettingsTests {
         #expect(Self.flint.weights(quantizable: true) == Self.flint)
         #expect(LaunchOptions.options(.memory, for: .unknown).count == 7)
         // Recalibrating the Neural Engine goes with the Neural Engine.
-        #expect(LaunchOptions.options(.requests, for: Self.moe).map(\.flag).filter { $0.hasSuffix("-ane") } == [])
-        #expect(LaunchOptions.options(.requests, for: .unknown).map(\.flag).filter { $0.hasSuffix("-ane") }
-            == ["--disable-ane", "--recalibrate-ane"])
+        #expect(LaunchOptions.options(.requests, for: Self.moe).map(\.flag).filter { $0.contains("-ane") } == [])
+        #expect(LaunchOptions.options(.requests, for: .unknown).map(\.flag).filter { $0.contains("-ane") }
+            == ["--disable-ane", "--flash-ane-indexer", "--recalibrate-ane"])
     }
 
     /// A context length longer than the model picked serves stays kept for a model that serves it,

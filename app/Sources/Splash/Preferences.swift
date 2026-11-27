@@ -675,13 +675,17 @@ extension LaunchOption {
             section: .requests, kind: .choice(standard: "Off", choices: [("all", "On")], custom: nil)),
         LaunchOption(
             flag: "--disable-ane", title: "Neural Engine for long prompts",
-            help: "Reads long prompts faster on models that can use it.",
+            help: "Lets supported models use the Neural Engine while reading prompts.",
             section: .requests, kind: .toggle(on: false)),
+        LaunchOption(
+            flag: "--flash-ane-indexer", title: "Flash-Next Neural Engine indexer",
+            help: "Tries the Neural Engine for the sparse-attention indexer’s query projection while Flash-Next reads a prompt. Experimental and off by default.",
+            section: .requests, kind: .toggle(on: true), requires: [neuralEngine]),
         LaunchOption(
             flag: "--recalibrate-ane", title: "Recalibrate Neural Engine",
             help: "Measures again at each start how much of a long prompt the Neural Engine reads, which makes the start longer. Turn it on if long prompts read slower than they should, start the model once, then turn it off.",
             section: .requests, kind: .toggle(on: true),
-            requires: [Requirement("Needs Neural Engine for long prompts on.") { $0["--disable-ane"] != "true" }]),
+            requires: [neuralEngine]),
         LaunchOption(
             flag: "--activations", title: "Activations",
             help: "Auto does some of the GPU’s math in 8 bits where M5 and later Macs run it faster, at a small cost in precision. 16-bit does none.",
@@ -694,6 +698,8 @@ extension LaunchOption {
 
     /// What the options of the SSD cache need: the cache itself.
     private static let ssdCache = Requirement("Needs the SSD cache (SSD Cache Size not Off).") { $0["--max-cache-disk"] != "0" }
+
+    private static let neuralEngine = Requirement("Needs Neural Engine for long prompts on.") { $0["--disable-ane"] != "true" }
 
     /// A size typed in, as `splash serve` takes one: bytes, or a number with K, M or G.
     private static func size(example: String) -> Value {
