@@ -47,6 +47,7 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
   // gather and weight kernels with the same grouping.
   moeTrellisExperts =
       std::ranges::any_of(moeBlocks, [](const auto *block) { return block->gate.routed.isTrellis(); });
+  moeWideQ6Experts = ops::moeWideQ6Experts(moeBlockShape(), moeBlocks);
   prefillProjections = decodeProjections;
   include(logits);
   // The draft's head over its subset of the vocabulary: a view of the head's

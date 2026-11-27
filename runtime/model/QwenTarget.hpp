@@ -141,11 +141,13 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // target then runs as a dense FFN beside the MoE passes on scratch rows of
   // its own (Qwen4ExpTarget::addPrefillExperts, model/LoraAdapter.hpp).
   bool sharedExpertLora = false;
+  bool moeWideQ6Experts = false;
   // The blocks' shape as their plans take it.
   [[nodiscard]] ops::MoeShape moeShape() const noexcept {
     ops::MoeShape shape = moeBlockShape();
     shape.int8Experts = moeInt8Experts;
     shape.trellisExperts = moeTrellisExperts;
+    shape.wideQ6Experts = moeWideQ6Experts;
     return shape;
   }
   // The target layer ids whose rows the DFlash2 draft reads, ascending.

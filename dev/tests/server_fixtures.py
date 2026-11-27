@@ -1014,6 +1014,7 @@ def main_args(**overrides):
             "gpu_share": 100,
             "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "disable_ane": False,
+            "flash_ane_indexer": False,
             "recalibrate_ane": False,
             "activations": None,
             "loop_adapter": None,
