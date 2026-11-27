@@ -157,7 +157,10 @@ def option_report(engine_facts):
     report = {}
     for family in FAMILIES:
         engine = engine_facts[family.name]
+        flash_ane_indexer = family.name == "Qwen3.8-Flash-Next"
         facts = engine | {
+            "neural_engine": engine["dense_ffn"] or flash_ane_indexer,
+            "flash_ane_indexer": flash_ane_indexer,
             "vision": family.vision,
             "reasoning_switch": family.chat_format.reasoning_switch,
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,

@@ -248,6 +248,7 @@ struct MoeCalibration final {
   // this many an expert runs 64-row expert tiles (MoeExpertTile::M64); kNever
   // never.
   uint32_t wideTileRoutes;
+  uint32_t wideQ6TileRoutes = kNever;
 };
 
 // The DFlash2 draft's decode kernels: the threadgroups every four cores keep
@@ -637,13 +638,17 @@ inline constexpr AttentionCalibration kApple9SmallAttention = [] {
 // keeps 32-row tiles: there 64-row ones took 3-6% more on the 35B's formats at
 // 1024 to 2048 rows, though 9-15% less at Inkling's NVFP4 shape at 768 to 2048
 // (unmeasured end to end). So does Apple9, where they gained nothing on a
-// 10-core M4, and so do the 10-core M5 and the M5 Max, unmeasured.
+// 10-core M4. On a 40-core M5 Max, Q6_K gate/up with Q8_0 down/shared
+// took 3.2% and 6.0% less GPU time at 40 routes per expert in two runs of
+// gguf-moe-benchmark tiles; Q5_K took 2.2% more. At that boundary only
+// the full 2048-row Flash-Next chunk changes and it already runs in warmup.
 inline constexpr uint32_t kApple10ProGpuCores = 16;
 // From as many cores an M5 Pro runs 64-row tiles from 64 routes an expert.
 inline constexpr uint32_t kApple10ProMoeFromCores = 20;
 inline constexpr MoeCalibration kApple10ProMoe{.wideTileRoutes = 64};
 inline constexpr MoeCalibration kApple10SixteenCoreMoe{.wideTileRoutes = 128};
 inline constexpr MoeCalibration kThirtyTwoRowMoe{.wideTileRoutes = kNever};
+inline constexpr MoeCalibration kApple10FortyCoreMoe{.wideTileRoutes = kNever, .wideQ6TileRoutes = 40};
 // The expert passes' K partitions follow the staged tile's wave law (they are
 // staged tiles of the same 64 threads a column pair): a pass splits K where its
 // grid holds fewer than `saturating` (6) threadgroups a core, which stream
@@ -727,6 +732,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
   MoeCalibration moe = !pro                              ? kThirtyTwoRowMoe
                        : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe
                                                          : kApple10ProMoe;
+  if (gpu == GpuClass::Apple10 && cores == 40) moe.wideQ6TileRoutes = kApple10FortyCoreMoe.wideQ6TileRoutes;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
   if (gpu != GpuClass::Apple9)

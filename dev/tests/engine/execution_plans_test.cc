@@ -1,5 +1,7 @@
 #include "TestChecks.hpp"
+#include "metal/abi/QuantFormat.h"
 #include "ops/ExecutionPlans.hpp"
+#include "ops/KernelSelection.hpp"
 #include "ops/LaneRows.hpp"
 #include "TestFamilies.hpp"
 
@@ -363,6 +365,33 @@ void ggufMoePlans() {
           "no 64-row passes for two shared slices", "a MoE plan of two shared slices on 64-row tiles was accepted");
 }
 
+void wideQ6ExpertTiles() {
+  MoeShape shape{2560, 512, 10, 640};
+  BlockMoeWeights q6;
+  q6.gate.routed.formatId = q6.up.routed.formatId = GGUF_FMT_Q6K;
+  q6.down.routed.formatId = q6.gate.shared.formatId = q6.up.shared.formatId = q6.down.shared.formatId = GGUF_FMT_Q80;
+  BlockMoeWeights q8 = q6, q5 = q6;
+  q8.gate.routed.formatId = q8.up.routed.formatId = GGUF_FMT_Q80;
+  q5.gate.routed.formatId = q5.up.routed.formatId = GGUF_FMT_Q5K;
+  const BlockMoeWeights *q6Blocks[]{&q6, &q8, &q6}, *q5Blocks[]{&q5, &q6, &q5};
+  shape.wideQ6Experts = moeWideQ6Experts(shape, q6Blocks);
+  require(shape.wideQ6Experts && !moeWideQ6Experts(shape, q5Blocks) && !moeWideQ6Experts(shape, {}) &&
+              !moeWideQ6Experts(routedShape, q6Blocks),
+          "wide Q6 layout detection must follow the actual target and gate/up formats");
+  for (const auto [family, cores] : {std::pair{10U, 40U}, {10U, 32U}, {9U, 40U}, {11U, 40U}}) {
+    DeviceCapabilities caps = device(family);
+    caps.gpuCoreCount = cores;
+    const ExecutionPlans plans(caps, Int8Activations::On);
+    const auto tile = [&](uint32_t rows, StepKind step) {
+      return plans.moe(shape, kRouterFormat, rows, step).configuration().expertTile;
+    };
+    const auto full = family == 10 && cores == 40 ? MoeExpertTile::M64 : MoeExpertTile::M32;
+    require(tile(2048, StepKind::Prefill) == full && tile(2047, StepKind::Prefill) == MoeExpertTile::M32 &&
+                tile(64, StepKind::Decode) == MoeExpertTile::M32,
+            "wide Q6 tiles must be limited to the measured prefill chunk and device");
+  }
+}
+
 // A dense tile of a sequence of more than one tile takes a history split per
 // the device's pages per split (KernelCalibration.hpp): one per 64 pages on
 // Apple9 GPUs of 10 cores or fewer, one per 32 elsewhere. Qwen3.6-35B-A3B's
@@ -665,6 +694,7 @@ int main() {
     precisionLineNamesWhatThePlansSelect();
     draftPlans();
     ggufMoePlans();
+    wideQ6ExpertTiles();
     decodeStepsRoundNoActivations();
     unknownCoreCount();
     memoryRates();

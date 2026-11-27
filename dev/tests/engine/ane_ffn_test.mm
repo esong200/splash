@@ -44,6 +44,7 @@
 #include "metal/abi/AneFfn.h"
 #include "metal/abi/QuantFormat.h"
 #include "ops/AneFfn.hpp"
+#include "ops/AneQsaQuery.hpp"
 #include "ops/Linear.hpp"
 
 #include <algorithm>
@@ -57,6 +58,7 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1327,12 +1329,93 @@ void program(MetalBackend &backend) {
   cacheFiles(sum);
 }
 
+// Compare each function with the stock GPU over every output element. The
+// injected failure must fill the same query using Metal in the failed
+// command, then decline later work before recording any dispatches.
+void flashQuery(MetalBackend &backend) {
+  constexpr uint32_t hidden = 2560, query = 512, key = 128, most = 2048;
+  std::uniform_real_distribution<float> random(-0.05F, 0.05F);
+  const auto matrix = [&](uint32_t rows, uint32_t columns) {
+    std::vector<uint16_t> values(size_t{rows} * columns);
+    for (auto &v : values) v = floatToBf16(random(rng));
+    return upload(backend, values);
+  };
+  const auto x = matrix(most, hidden);
+  const auto qw = QuantizedSegment::rows(GGUF_FMT_BF16, query, hidden, matrix(query, hidden));
+  const auto kw = QuantizedSegment::rows(GGUF_FMT_BF16, key, hidden, matrix(key, hidden));
+  const auto output = [&](uint32_t width) { return filled(backend, size_t{most} * width * 4, 0); };
+  const auto gpuQ = output(query), gpuK = output(key), aneQ = output(query), aneK = output(key);
+  const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+  FloatProjection q{&qw, aneQ, query}, k{&kw, aneK, key};
+  ane::ProgramInstrumentation::arm({.construction = true});
+  if (AneQsaQuery::create(backend)) fail("Flash QSA used a refused program");
+  for (const auto &fault : {ane::ProgramInstrumentation::Faults{}, ane::ProgramInstrumentation::Faults{.failingEvaluation = 1},
+                           ane::ProgramInstrumentation::Faults{.poisonedEvaluation = 1},
+                           ane::ProgramInstrumentation::Faults{.stalledEvaluation = 1}}) {
+    const bool refuse = fault.failingEvaluation || fault.poisonedEvaluation || fault.stalledEvaluation;
+    if (refuse) ane::ProgramInstrumentation::arm(fault);
+    auto ane = AneQsaQuery::create(backend);
+    if (!ane) throw std::runtime_error("could not prepare Flash QSA query test");
+    if (ane->allocatedBytes() > AneQsaQuery::plannedBytes()) fail("Flash QSA query exceeded its memory reservation");
+    if (CommandGraph graph; ane->add(graph, x, q, k, 16) || !graph.empty()) fail("Flash QSA took a decode step");
+    for (const uint32_t rows : {512u, 1024u, 2048u}) {
+      q.tile = linear.ggufFloatTile(rows, query, qw.formatId);
+      k.tile = linear.ggufFloatTile(rows, key, kw.formatId);
+      const std::array<FloatProjection, 2> gpu{{{&qw, gpuQ, query, 0, q.tile}, {&kw, gpuK, key, 0, k.tile}}};
+      CommandGraph reference, candidate;
+      addGgufFloat(reference, x, gpu, rows, FloatOutput::Float32);
+      if (!ane->add(candidate, x, q, k, rows)) {
+        if (refuse && rows > 512 && candidate.empty()) continue;
+        fail("eligible Flash QSA query declined");
+        break;
+      }
+      run(backend, reference);
+      // A previously correct projection must not mask a missing fallback or
+      // a row that either pass failed to write in this invocation.
+      std::fill_n(static_cast<float *>(aneQ.contents()), size_t{rows} * query,
+                  std::numeric_limits<float>::quiet_NaN());
+      std::fill_n(static_cast<float *>(aneK.contents()), size_t{rows} * key,
+                  std::numeric_limits<float>::quiet_NaN());
+      run(backend, candidate);
+      double error = 0, scale = 0;
+      for (uint64_t i = 0; i < size_t{rows} * query; ++i) {
+        const double a = contents<float>(gpuQ)[i], b = contents<float>(aneQ)[i];
+        error += (a - b) * (a - b);
+        scale += a * a;
+      }
+      const double rms = std::sqrt(error / scale);
+      if (!(rms <= (refuse ? 0.0 : 0.02))) fail("Flash QSA query differs from Metal");
+      if (std::memcmp(gpuK.contents(), aneK.contents(), size_t{rows} * key * 4)) fail("Flash QSA changed the keys");
+      if (!refuse) {
+        const auto time = [&](const auto &graph) {
+          const auto start = AwakeClock::now();
+          run(backend, graph);
+          return millisecondsSince(start);
+        };
+        std::array<double, 4> before{}, after{};
+        for (unsigned i = 0; i < 4; i++) {
+          if (!(i & 1)) before[i] = time(reference);
+          after[i] = time(candidate);
+          if (i & 1) before[i] = time(reference);
+        }
+        std::sort(before.begin(), before.end());
+        std::sort(after.begin(), after.end());
+        std::cout << "Flash QSA rows " << rows << ", relative RMS " << rms
+                  << ", warm Metal " << (before[1] + before[2]) / 2 << " ms, ANE + Metal "
+                  << (after[1] + after[2]) / 2 << " ms\n";
+      }
+    }
+    if (ane->evaluations() != (refuse ? 0 : 15)) fail("unexpected count of successful Flash QSA evaluations");
+  }
+  section("Flash QSA query and fallback");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   const std::string_view mode = argc == 3 ? argv[2] : "";
-  if (mode != "kernels" && mode != "split" && mode != "faults" && mode != "program") {
-    std::cerr << "usage: ane-ffn METALLIB kernels|split|faults|program\n";
+  if (mode != "kernels" && mode != "split" && mode != "faults" && mode != "program" && mode != "qsa") {
+    std::cerr << "usage: ane-ffn METALLIB kernels|split|faults|program|qsa\n";
     return 2;
   }
   try {
@@ -1344,6 +1427,8 @@ int main(int argc, char **argv) {
       inputs(backend, signs, sign);
       weights(backend, signs, sign);
       join(backend);
+    } else if (mode == "qsa") {
+      flashQuery(backend);
     } else if (mode == "split") {
       split(backend);
     } else if (mode == "faults") {

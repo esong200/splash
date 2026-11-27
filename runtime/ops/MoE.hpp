@@ -88,6 +88,9 @@ struct MoeShape final {
   // its prefill plans then run the int8 passes and size their scratch
   // (MoeConfig::int8Passes).
   bool int8Experts = false;
+  // The wide-router Q6_K gate/up and Q8_0 down/shared layout that has a
+  // measured 64-row prefill tile (moeWideQ6Experts).
+  bool wideQ6Experts = false;
   // A biased selection ranks the experts by sigmoid(score) plus each one's
   // bias (BlockMoeWeights::selectionBias) and scales its weights by
   // routedScale, which is 1 for every other selection.

@@ -513,7 +513,7 @@ class ServeOption:
     # What a model's family must have for the option to act on it, one of
     # the facts install/families.py reports: a fact of its layout, as the
     # engine gives it (experts, recurrent_state, ple_table, sparse_kv,
-    # dense_ffn), or of its release (vision; reasoning_switch, its chat
+    # dense_ffn), its Neural Engine paths (neural_engine), or its release (vision; reasoning_switch, its chat
     # format's effort reaching the model, and prompt_switches_reasoning, the
     # effort turning its reasoning on and off). None: every model.
     needs: str | None = None
@@ -1004,7 +1004,19 @@ SERVE_OPTIONS = (
             "prompts also use the Neural Engine when that is faster)",
         ),
         engine=EngineArgument("--ane", text=_spelled("off")),
-        needs="dense_ffn",
+        needs="neural_engine",
+    ),
+    ServeOption(
+        "--flash-ane-indexer",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="try the Neural Engine for Flash-Next's sparse-attention indexer "
+            "query projection during prefill (experimental, default: off)",
+        ),
+        engine=EngineArgument("--flash-ane-indexer", text=_spelled("on")),
+        needs="flash_ane_indexer",
     ),
     ServeOption(
         "--recalibrate-ane",
@@ -1121,6 +1133,8 @@ def check_serve_arguments(parser, args):
         )
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")
+    if args.flash_ane_indexer and args.disable_ane:
+        parser.error("--flash-ane-indexer cannot be used with --disable-ane")
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"

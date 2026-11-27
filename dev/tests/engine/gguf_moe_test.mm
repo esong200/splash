@@ -1434,6 +1434,7 @@ int moe(MetalBackend &backend) {
                                          std::array<const char *, 3>{"q5k", "nvfp4", "q80"}})
       models.push_back({fmtNamed(gate), fmtNamed(up), fmtNamed(down), fmtNamed(gate), fmtNamed(up), fmtNamed(down)});
   } else {
+    if (kExperts == 512) models.push_back({Q6K, Q6K, Q80, Q80, Q80, Q80});
     for (int f = 0; f < FMT_COUNT; ++f)
       for (const bool upInGateFormats : {false, true}) models.push_back(modelFormats(shape, f, upInGateFormats));
   }

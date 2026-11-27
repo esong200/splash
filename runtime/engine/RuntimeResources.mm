@@ -596,6 +596,8 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   // key is pooled, normalized or rotated changes this line.
   if (kv.indexDimension)
     canonical << " index " << kv.indexDimension << " bf16 block " << SPLASH_ATTENTION_BLOCK_TOKENS;
+  if (identity.flashAneIndexer)
+    canonical << " flash-ane-indexer-v1";
   // A sliding window (kv::Layout::windowTokens), which also orders a page's
   // regions in its slot (kv::Layout::region) and labels a slot with its
   // page's form (KvSlotLabel). A layout without one keeps the line it had.
@@ -755,6 +757,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // A synchronous command wait gives up when the process shuts down, also
   // after startup.
   backend->setWaitInterrupt(config.cancelled);
+  const bool flashAneIndexer =
+      config.flashAneIndexer && config.model.family() == model::Qwen4ExpLayout{}.family;
   // One disk quota serves KV pages and states. Without room for a state,
   // disk KV cannot preserve a restorable prefix, so the tier stays off, and
   // no state's write needs the staging buffer the plan would set aside. The
@@ -920,7 +924,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     try {
       const auto arenas = [&](model::StreamedParts parts) {
         const model::ModelMemoryPlan streamed = model::plannedRuntimeMemory(
-            config.model, target, operators, config.kvFormat, config.stateFormat, parts, lanes);
+            config.model, target, operators, config.kvFormat, config.stateFormat, parts, lanes, flashAneIndexer);
         return streamed.sharedPrefillPlannedAllocatedBytes + streamed.sharedDecodePlannedAllocatedBytes;
       };
       for (const bool table : {false, true}) {
@@ -1006,10 +1010,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   model::ModelMemoryPlan modelMemoryPlan, spillModelMemoryPlan;
   const auto planRuntime = [&] {
     modelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
-                                                  model::StreamedParts::loaded(loaded), lanes);
+                                                  model::StreamedParts::loaded(loaded), lanes, flashAneIndexer);
     if (kvMaySpill)
       spillModelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
-                                                         model::StreamedParts::loaded(loaded, true), lanes);
+                                                         model::StreamedParts::loaded(loaded, true), lanes, flashAneIndexer);
   };
   // Loads the model as loadOptions says, `again` where a store the plan sized
   // is laid out again (below), and plans its runtime memory as it loaded.
@@ -1203,6 +1207,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                              loaded.descriptor.ropeScaling);
     cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
+    cacheIdentity.flashAneIndexer = flashAneIndexer;
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }
@@ -1579,7 +1584,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
-          memoryPlan_.breakdown().maximumBatchWidth};
+          memoryPlan_.breakdown().maximumBatchWidth, cacheIdentity_.flashAneIndexer};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

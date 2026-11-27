@@ -65,6 +65,8 @@ struct RuntimeCacheIdentity {
   // every cached page and state was computed at.
   std::string_view cachedStates = "int8";
   ops::Int8Activations activations = ops::Int8Activations::On;
+  // The sparse indexer’s query precision can change its selected attention blocks.
+  bool flashAneIndexer = false;
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
@@ -187,6 +189,7 @@ struct RuntimeResourcesConfig {
   // --disable-ane, and a benchmark round runs the split of the first so that
   // rounds repeat one another.
   AneFfnSetting aneFfn;
+  bool flashAneIndexer = false;
   // A relaunch's context (--relaunch-context): the context the server's
   // first engine served, which the server passes to its relaunches. The
   // relaunch decides the rest as that engine did, for --max-context or as

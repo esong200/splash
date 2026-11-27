@@ -12,6 +12,20 @@ decoding, specialized Metal kernels, and automatic memory planning, with
 vision, tool calling, and a built-in chat page.
 It reuses cached prefixes and batches concurrent requests automatically.
 
+## Flash-Next on M5 Max
+
+This fork starts from Splash 1.7.3. On a 40-core M5 Max, the Flash-Next
+Q6_K expert path uses 64-row Metal tiles for full 2,048-token prefill
+chunks. Existing Q4, Q5 and dense 27B models keep their upstream kernel
+selection. The optional `--flash-ane-indexer` experiment sends a sparse
+attention query projection to the Neural Engine. Metal is the default.
+
+Build the fork in its own checkout with `make platform-check install-environment`
+and `make -j4 all`. In Splash Console, select the executable named `splash`
+at the top of that checkout. It launches this checkout's server and native
+engine and accepts the usual local GGUF or MLX model path. Selecting the
+Homebrew launcher switches back to the packaged runtime.
+
 ## Quick start
 
 [Download the Splash desktop app](https://github.com/incoai/splash/releases/latest/download/Splash.dmg)

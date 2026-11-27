@@ -139,6 +139,10 @@ OPTIONS = {
         "--cached-states", {"int8": "int8", "exact": "exact"}, ("", "fp32", "Exact")
     ),
     "--disable-ane": ([(["--disable-ane"], True)], []),
+    "--flash-ane-indexer": (
+        [(["--flash-ane-indexer"], True)],
+        [["--disable-ane", "--flash-ane-indexer"], ["--flash-ane-indexer", "--disable-ane"]],
+    ),
     "--recalibrate-ane": (
         [(["--recalibrate-ane"], True)],
         [["--recalibrate-ane", "--disable-ane"]],
@@ -459,10 +463,10 @@ class ServeOptionsTests(unittest.TestCase):
     def test_launcher_forwards_exactly_what_the_server_parses(self):
         # Every option at once, but that options refused together each travel
         # without the other: the effort of every request and the default
-        # effort, and --recalibrate-ane and --disable-ane.
+        # effort, and the Neural Engine options with --disable-ane.
         for left_out in (
             ("--default-reasoning-effort", "--disable-ane"),
-            ("--reasoning-effort", "--recalibrate-ane"),
+            ("--reasoning-effort", "--recalibrate-ane", "--flash-ane-indexer"),
         ):
             with self.subTest(left_out=left_out):
                 self.forward_all_but(left_out)

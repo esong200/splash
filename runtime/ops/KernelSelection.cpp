@@ -452,6 +452,25 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
   });
 }
 
+bool moeWideQ6Experts(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept {
+  if (shape.hiddenSize != 2560 || shape.expertIntermediateSize != 640 || shape.experts != 512 ||
+      shape.expertsPerToken != 10 || shape.sharedSlices != 1 || shape.router != MoeRouter::Softmax || !shape.sharedGate)
+    return false;
+  // One plan serves all blocks. The UD-Q6_K_XL checkpoint promotes one of
+  // its 48 gate/up pairs to Q8_0; a checkpoint with just one Q6_K pair does
+  // not follow that pair's cost.
+  size_t q6Pairs = 0;
+  for (const BlockMoeWeights *block : blocks) {
+    const uint32_t gate = block->gate.routed.formatId;
+    if ((gate != GGUF_FMT_Q6K && gate != GGUF_FMT_Q80) || block->up.routed.formatId != gate ||
+        block->down.routed.formatId != GGUF_FMT_Q80 || block->gate.shared.formatId != GGUF_FMT_Q80 ||
+        block->up.shared.formatId != GGUF_FMT_Q80 || block->down.shared.formatId != GGUF_FMT_Q80)
+      return false;
+    q6Pairs += gate == GGUF_FMT_Q6K;
+  }
+  return q6Pairs > blocks.size() / 2;
+}
+
 // Every GPU runs the experts on the staged tile: against the register tile, a
 // 35B-shaped layer takes 16-42% less time on a 10-core M4 at one to four
 // decode lanes of random routes; Apple9 GPUs of 11 to 40 cores are
@@ -468,13 +487,13 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 //
 // A prefill chunk on the staged passes whose routes average
 // MoeCalibration::wideTileRoutes or more an expert (on the M5 Pro 64 from 20
-// cores and 128 on the 16-core, never elsewhere: KernelCalibration.hpp) runs
+// cores and 128 on the 16-core: KernelCalibration.hpp) runs
 // 64-row tiles, which stream an expert's weights once for up to 64 of its
 // rows, their tiles running 8-, 16-, 32- or 64-row matmuls by their live
 // rows; a row's bits are the same on every tile. From 20 cores Inkling-2-Mini
 // (8 of 128) takes them from 1024 rows, the 35B and the 122B (8 of 256) at
-// 2048; on the 16-core Inkling-2-Mini at 2048 alone. Flint and Flash-Next
-// never do (a 2048-row chunk averages 48 and 40 routes an expert), and
+// 2048; on the 16-core Inkling-2-Mini at 2048 alone. The 40-core M5 Max
+// takes the measured Q6_K layout at 40 routes an expert.
 // Flint's routing, of two shared slices, has no 64-row passes (MoePlan
 // refuses them). The int8 passes, whose tile holds 32 rows
 // (GGUF_PREFILL_INT8_ROWS), keep 32-row tiles.
@@ -505,6 +524,9 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
   config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
+  const uint32_t wideRoutes = shape.wideQ6Experts
+                                  ? std::min(calibration.moe.wideTileRoutes, calibration.moe.wideQ6TileRoutes)
+                                  : calibration.moe.wideTileRoutes;
   // A step of at most the device's narrow rows reads its rows in place
   // (MoeCalibration::narrowRows, MoePlan::narrow), and a decode step of more
   // rows than an 8-row tile holds, up to them (a verify block on Apple10 and
@@ -517,7 +539,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
                           ? MoeExpertTile::M16
                       : routes <= shape.experts ? MoeExpertTile::M8
                       : step == StepKind::Prefill && !config.int8Passes &&
-                              routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
+                              routes >= uint64_t{wideRoutes} * shape.experts
                           ? MoeExpertTile::M64
                           : MoeExpertTile::M32;
   // A decode step's pass on 8-row tiles splits K by its grid's threadgroups a
