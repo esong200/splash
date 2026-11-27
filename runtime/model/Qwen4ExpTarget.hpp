@@ -109,6 +109,10 @@ private:
   // group's chunks share the branch (Qwen4Steps), which the next chunk's
   // experts overwrite before the layer after reads it.
   [[nodiscard]] bool defersCombine(const PrefillStep &step, uint32_t index) const;
+  // Dense steps keep raw keys for future blocks. Sparse steps also need
+  // every row's normalized and rotated query, including a mixed batch.
+  void addQsaProjections(PrefillStep &step, const Qwen4IndexerWeights &indexer, const metal::MetalBuffer &keys,
+                         const ops::LayoutRows &layout, bool sparse) const;
   // The QSA of the attention layer the step reaches next: the indexer's
   // projections of the step's rows; a prompt sequence's blocks its rows
   // complete into its index and its pending keys after them, or a verify

@@ -818,6 +818,71 @@ void pleTreeTest(MetalBackend &backend, std::span<const uint32_t> parents, uint3
   }
 }
 
+// The short-context shortcut writes the same raw bf16 keys the stock Q/K
+// graph hands to pooling and commit. Compare the actual GPU graphs, including
+// the calibrated packed GEMM, ragged lane layouts and a per-layer key view.
+void qsaDenseProjection(MetalBackend &backend) {
+  constexpr uint32_t width = 2560, key = BLOCK_INDEXER_DIMENSION, query = BLOCK_INDEXER_HEADS * key, most = 2048;
+  std::mt19937 rng(207);
+  const MetalBuffer x = upload(backend, bf16s(randoms(rng, most * width, 0.6f)));
+  const NormWeights norm{upload(backend, randoms(rng, key, 0.7f)), true};
+  const MetalBuffer cos = upload(backend, randoms(rng, most * SPLASH_TARGET_ROPE_PAIRS, 0.9f));
+  const MetalBuffer sin = upload(backend, randoms(rng, most * SPLASH_TARGET_ROPE_PAIRS, 0.9f));
+  const MetalBuffer q32 = scratch(backend, most * query * 4), k32 = scratch(backend, most * key * 4);
+  const MetalBuffer q16 = scratch(backend, most * query * 2), stock = scratch(backend, most * key * 2);
+  constexpr uint32_t guard = key * 2;
+  const MetalBuffer backing = scratch(backend, most * key * 2 + 2 * guard);
+  for (const uint32_t format : {uint32_t{GGUF_FMT_BF16}, ops::QuantizedSegment::kFloat32}) {
+    const auto weight = [&](uint32_t n) {
+      const auto values = randoms(rng, n * width, 0.02f);
+      return ops::QuantizedSegment::rows(format, n, width,
+                                          format == GGUF_FMT_BF16 ? upload(backend, bf16s(values)) : upload(backend, values));
+    };
+    const auto qw = weight(query), kw = weight(key);
+    const ops::Projection projection(key, width, ops::BlockWeights{{kw}});
+    for (const uint32_t rows : {1u, 8u, 15u, 16u, 64u, 513u, most}) {
+      const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On,
+                               rows <= 16 ? ops::StepKind::Decode : ops::StepKind::Prefill);
+      std::vector<ops::LaneRows> lanes{{0, rows}};
+      if (rows > 1) lanes = {{0, rows / 2}, {rows / 2, rows - rows / 2}};
+      const auto layout = stepOf(lanes);
+      const auto bytes = rows * key * 2;
+      const auto fast = backend.view(backing, guard, bytes);
+      std::memset(backing.contents(), 0x5A, bytes + 2 * guard);
+      std::memset(stock.contents(), 0xA5, bytes);
+      CommandGraph reference, candidate;
+      const std::array<ops::FloatProjection, 2> both{{{&qw, q32, query, 0, linear.ggufFloatTile(rows, query, format)},
+                                                     {&kw, k32, key, 0, linear.ggufFloatTile(rows, key, format)}}};
+      ops::addGgufFloat(reference, x, both, rows, ops::FloatOutput::Float32);
+      ops::BlockIndexer::addProject(reference, q32, k32, norm, cos, sin, q16, stock, laneRowsOf(backend, lanes),
+                                    {layout.lanes, rows, layout.laneCap});
+      const bool added = ops::BlockIndexer::addDenseKeys(candidate, linear, x, projection, fast, rows);
+      if (!added || candidate.dispatches().size() != 1) {
+        check(false, "dense indexer must encode only the keys");
+        continue;
+      }
+      run(backend, reference);
+      run(backend, candidate);
+      const auto *memory = static_cast<const uint8_t *>(backing.contents());
+      const auto untouched = [](uint8_t x) { return x == 0x5A; };
+      check(!std::memcmp(stock.contents(), fast.contents(), bytes) &&
+                std::all_of(memory, memory + guard, untouched) &&
+                std::all_of(memory + guard + bytes, memory + 2 * guard + bytes, untouched),
+            "dense indexer " + std::string(kw.name()) + " " + std::to_string(rows) +
+                " packed rows match stock keys bit for bit, within the layer's slice");
+    }
+  }
+  const auto quantRows = ops::QuantizedSegment::rows(GGUF_FMT_Q80, key, width, {});
+  const ops::Projection quant(key, width, ops::BlockWeights{{quantRows}});
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Decode);
+  CommandGraph refused;
+  check(!ops::BlockIndexer::addDenseKeys(refused, linear, x, quant, stock, 8) && refused.empty(),
+        "quantized indexer rows leave the full fp32 projection to the caller");
+  check(!ops::BlockIndexer::sparse(0, 2048, 512) && !ops::BlockIndexer::sparse(2035, 16, 512) &&
+            ops::BlockIndexer::sparse(2036, 16, 512) && ops::BlockIndexer::sparse(2051, 1, 512),
+        "Flash indexer keeps the query when any lane can reach its 513th complete block");
+}
+
 // A QSA lane: its tokens' raw keys, its pages of the index in a shuffled
 // table of its own, and its pending keys, which the GPU passes from one of
 // its steps to the next.
@@ -2570,13 +2635,14 @@ int main(int argc, const char *argv[]) {
       if (argc != 2 && !bitwise) throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise]");
       MetalBackend backend(argv[1]);
       if (bitwise) {
-        // Uninstrumented: the norm's kernels alone, exact.
+        // Uninstrumented: compare the actual production kernels bit for bit.
         if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
         for (const uint32_t hidden : kNormWidths) {
           hyperNormKernelsTest(backend, true, hidden);
           hyperCombineNormTest(backend, true, hidden);
         }
         hyperLowTest(backend, true);
+        qsaDenseProjection(backend);
       } else {
         hyperTest(backend, kHidden, kRank);
         hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);

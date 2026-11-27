@@ -141,7 +141,10 @@ OPTIONS = {
     "--disable-ane": ([(["--disable-ane"], True)], []),
     "--flash-ane-indexer": (
         [(["--flash-ane-indexer"], True)],
-        [["--disable-ane", "--flash-ane-indexer"], ["--flash-ane-indexer", "--disable-ane"]],
+        [
+            ["--disable-ane", "--flash-ane-indexer"],
+            ["--flash-ane-indexer", "--disable-ane"],
+        ],
     ),
     "--recalibrate-ane": (
         [(["--recalibrate-ane"], True)],
