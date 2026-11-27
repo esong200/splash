@@ -598,10 +598,14 @@ extension LaunchOption {
             help: "Reads long prompts faster on models that can use it.",
             section: .inference, kind: .toggle(on: false)),
         LaunchOption(
+            flag: "--flash-ane-indexer", title: "Flash-Next Neural Engine indexer",
+            help: "Tries the Neural Engine for the sparse-attention indexer’s query projection while Flash-Next reads a prompt. Experimental and off by default.",
+            section: .inference, kind: .toggle(on: true), requires: [neuralEngine]),
+        LaunchOption(
             flag: "--recalibrate-ane", title: "Recalibrate Neural Engine",
             help: "Measures again at each start how much of a long prompt the Neural Engine reads, which makes the start longer. Turn it on if long prompts read slower than they should, start the model once, then turn it off.",
             section: .inference, kind: .toggle(on: true),
-            requires: [Requirement("Turn on “Neural Engine for long prompts”.") { $0["--disable-ane"] != "true" }]),
+            requires: [neuralEngine]),
         LaunchOption(
             flag: "--activations", title: "Activation precision",
             help: "Auto uses 8-bit activations for some operations on M5 and newer Macs to improve speed. Choose 16-bit to avoid this loss of precision.",
@@ -736,6 +740,8 @@ extension LaunchOption {
 
     /// What the options of the SSD cache need: the cache itself.
     private static let ssdCache = Requirement("Turn on the SSD cache by choosing a size.") { $0["--max-cache-disk"] != "0" }
+
+    private static let neuralEngine = Requirement("Turn on “Neural Engine for long prompts”.") { $0["--disable-ane"] != "true" }
 
     /// A size typed in, as `splash serve` takes one: bytes, or a number with K, M or G.
     private static func size(example: String) -> Value {
