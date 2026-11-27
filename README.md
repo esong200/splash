@@ -14,11 +14,13 @@ It reuses cached prefixes and batches concurrent requests automatically.
 
 ## Flash-Next on M5 Max
 
-This fork starts from Splash 1.7.3. On a 40-core M5 Max, the Flash-Next
-Q6_K expert path uses 64-row Metal tiles for full 2,048-token prefill
-chunks. Existing Q4, Q5 and dense 27B models keep their upstream kernel
-selection. The optional `--flash-ane-indexer` experiment sends a sparse
-attention query projection to the Neural Engine. Metal is the default.
+This fork starts from Splash 1.7.3. Flash-Next skips indexer queries while
+every attention block still fits in its top-512 selection, and continues
+building the keys needed by later tokens. On a 40-core M5 Max, eligible
+Q6_K experts also use 64-row Metal tiles for full 2,048-row prefill
+steps. The optional `--flash-ane-indexer` experiment runs a sparse
+attention query projection on the Neural Engine. Metal is the default.
+See the [M5 Max measurements and reproduction steps](docs/flash-next-m5.md).
 
 Build the fork in its own checkout with `make platform-check install-environment`
 and `make -j4 all`. In Splash Console, select the executable named `splash`
