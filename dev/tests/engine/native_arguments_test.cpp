@@ -154,6 +154,7 @@ void testServerCommandLines(const char *path) {
       {"image_patches_default",
        [](NativeArguments &read) { read.maxImagePatches = 16384; }},
       {"idle_sleep", [](NativeArguments &read) { read.preventIdleSleep = false; }},
+      {"flash_ane_indexer", [](NativeArguments &read) { read.flashAneIndexer = true; }},
       {"disable_ane", [](NativeArguments &read) { read.neuralEngine = false; }},
       {"recalibrate_ane", [](NativeArguments &read) { read.recalibrateAne = true; }},
       {"activations_bf16", [](NativeArguments &read) { read.int8Activations = ops::Int8Activations::Off; }},
@@ -223,6 +224,7 @@ void testServerCommandLines(const char *path) {
            read.idleReleaseSeconds == meant.idleReleaseSeconds &&
            read.preventIdleSleep == meant.preventIdleSleep &&
            read.neuralEngine == meant.neuralEngine && read.recalibrateAne == meant.recalibrateAne &&
+           read.flashAneIndexer == meant.flashAneIndexer &&
            read.pleMemory == meant.pleMemory && read.pleFileCache == meant.pleFileCache &&
            read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
            read.kvSpillAlways == meant.kvSpillAlways &&
@@ -313,6 +315,8 @@ void testRefusals() {
             "--idle-release requires off or a positive number of seconds");
   refuses({"auto", "auto", "--idle-sleep", "never"},
           "--idle-sleep requires prevent or allow");
+  refuses({"auto", "auto", "--flash-ane-indexer", "maybe"}, "--flash-ane-indexer requires on or off");
+  refuses({"auto", "auto", "--flash-ane-indexer", "on", "--ane", "off"}, "--flash-ane-indexer requires --ane on");
   refuses({"auto", "auto", "--ane", "gpu"}, "--ane requires on or off");
   refuses({"auto", "auto", "--ane-calibration", "on"}, "--ane-calibration requires again");
   for (const char *value : {"on", "off", "BF16", ""})

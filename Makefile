@@ -1,4 +1,14 @@
 XCRUN := xcrun
+# Xcode can install the standalone Metal component before xcrun discovers it
+# in its default toolchain. Use the installed component on those Macs.
+ifeq ($(strip $(TOOLCHAINS)),)
+ifeq ($(shell $(XCRUN) -sdk macosx metal --version >/dev/null 2>&1 && echo available),)
+installed_metal_toolchain := $(shell xcodebuild -showComponent MetalToolchain 2>/dev/null | sed -n 's/^Toolchain Identifier: //p')
+ifneq ($(installed_metal_toolchain),)
+export TOOLCHAINS := $(installed_metal_toolchain)
+endif
+endif
+endif
 CXX := $(XCRUN) -sdk macosx clang++
 METAL := $(XCRUN) -sdk macosx metal
 METALLIB := $(XCRUN) -sdk macosx metallib
@@ -255,6 +265,7 @@ ENGINE_INSTRUMENTED_ANE_OBJECT := $(ENGINE_BUILD)/ane/ProgramInstrumented.o
 # the same way.
 ENGINE_INSTRUMENTED_RUNTIME_OBJECT := $(ENGINE_BUILD)/model/RuntimeInstrumented.o
 ENGINE_CPP_SOURCES := \
+	runtime/ops/AneQsaQuery.cpp \
 	runtime/ops/AneFfn.cpp \
 	runtime/ops/AneFfnCalibration.cpp \
 	runtime/ops/AneFfnMeasurement.cpp \

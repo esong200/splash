@@ -69,6 +69,7 @@ struct NativeArguments final {
   // Neural Engine when that is faster (splash serve --disable-ane turns it
   // off).
   bool neuralEngine = true;
+  bool flashAneIndexer = false;
   // --ane-calibration again: the split's start calibrates again instead of
   // taking this Mac's record (splash serve --recalibrate-ane,
   // AneFfnSetting::recalibrate).

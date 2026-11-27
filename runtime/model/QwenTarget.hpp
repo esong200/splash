@@ -136,10 +136,12 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // Whether the blocks' experts take the int8 prefill passes: their routing
   // and formats (ops::moeInt8Experts), and resident (RuntimeGeometry::from).
   bool moeInt8Experts = false;
+  bool moeWideQ6Experts = false;
   // The blocks' shape as their plans take it.
   [[nodiscard]] ops::MoeShape moeShape() const noexcept {
     ops::MoeShape shape = moeBlockShape();
     shape.int8Experts = moeInt8Experts;
+    shape.wideQ6Experts = moeWideQ6Experts;
     return shape;
   }
   // The target layer ids whose rows the DFlash2 draft reads, ascending.

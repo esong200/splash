@@ -102,6 +102,15 @@ public:
         std::move(grid), threads);
   }
 
+  // Select an existing dispatch at execution time with a GPU or host-written
+  // threadgroup grid. Return its original extent so a fallback can restore it.
+  [[nodiscard]] DispatchSize indirectLast(IndirectGrid grid) {
+    if (dispatches_.empty()) throw std::logic_error("an indirect grid needs a dispatch");
+    auto &dispatch = dispatches_.back();
+    dispatch.indirectThreadgroups = std::move(grid);
+    return dispatch.threadgroups;
+  }
+
   // Gives the last dispatch the GPU addresses of `buffers` as a table at the
   // index after its parameter struct (ComputeDispatch::addresses), which it
   // reads, or reads and writes when `writes`.

@@ -154,6 +154,7 @@ struct RuntimeContext final {
   // Whether its context may reach sharded selection, as its start's plan
   // holds it (QwenTargetGeometry::shardedSelection).
   bool shardedSelection = true;
+  bool flashAneIndexer = false;
 };
 
 // What the step costs a start's decode warmups measure follow
@@ -241,7 +242,8 @@ struct StreamedParts final {
 plannedRuntimeMemory(const LoadedModel &model,
                      const ops::ExecutionPlans &operators,
                      kv::Format kvFormat, ops::GdnStateFormat stateFormat, StreamedParts parts,
-                     uint32_t lanes = ExecutionLimits::defaultLanes, bool shardedSelection = true);
+                     uint32_t lanes = ExecutionLimits::defaultLanes, bool shardedSelection = true,
+                     bool flashAneIndexer = false);
 // Those of a model of `descriptor` whose target's files give `target`
 // (plannedTargetGeometry) with `parts` streaming, before it loads: they plan
 // the stores of every part that may stream (engine::planStreamedMemory).
@@ -250,7 +252,7 @@ plannedRuntimeMemory(const LoadedModel &model,
                                                    const ops::ExecutionPlans &operators, kv::Format kvFormat,
                                                    ops::GdnStateFormat stateFormat, StreamedParts parts,
                                                    uint32_t lanes = ExecutionLimits::defaultLanes,
-                                                   bool shardedSelection = true);
+                                                   bool shardedSelection = true, bool flashAneIndexer = false);
 [[nodiscard]] std::unique_ptr<RuntimeModel>
 createRuntime(RuntimeContext context);
 

@@ -30,7 +30,7 @@ ops::NgramShape ngramShape(const QwenTargetGeometry &g) {
 // width: in one dispatch when the two take the same tile.
 void addIndexerProjections(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                            const Qwen4IndexerWeights &indexer, metal::MetalBuffer query, metal::MetalBuffer key,
-                           uint32_t rows) {
+                           uint32_t rows, ops::AneQsaQuery *ane = nullptr) {
   const auto projection = [&](const ops::Projection &weights, metal::MetalBuffer output) {
     const auto &segments = weights.blocks().segments;
     if (segments.size() != 1 || !segments.front().isFloat())
@@ -40,6 +40,7 @@ void addIndexerProjections(metal::CommandGraph &graph, const ops::Linear &linear
   };
   const std::array<ops::FloatProjection, 2> projections{projection(indexer.query, std::move(query)),
                                                         projection(indexer.key, std::move(key))};
+  if (ane && ane->add(graph, input, projections[0], projections[1], rows)) return;
   ops::addGgufFloat(graph, std::move(input), projections, rows, ops::FloatOutput::Float32);
 }
 
@@ -98,9 +99,10 @@ void addStreamCapture(metal::CommandGraph &graph, const QwenTargetGeometry &geom
 
 Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry,
                                metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
-                               uint32_t prefillChunks)
+                               uint32_t prefillChunks, bool flashAneIndexer)
     : QwenTarget(weights, geometry, backend, operators), weights_(weights),
-      steps_(weights, geometry_, backend, prefillChunks) {
+      steps_(weights, geometry_, backend, prefillChunks),
+      aneQuery_(flashAneIndexer ? ops::AneQsaQuery::create(backend) : nullptr) {
   static_assert(Qwen4ExpLayout{}.relativeAttention().empty(),
                 "the layout states the attention its target's layers run");
   const LayerLoop loop = weights.layout.loop();
@@ -116,7 +118,11 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
   requireDraftRows(false, false);
 }
 
-QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
+QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept {
+  auto scratch = steps_.allocatedBytes();
+  if (aneQuery_) scratch.prefill += aneQuery_->allocatedBytes();
+  return scratch;
+}
 
 std::vector<uint32_t> Qwen4ExpTarget::verifyTableRows(const ops::LaneRows &rows) const {
   return steps_.verifyPleRows(rows);
@@ -409,7 +415,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
         sparse || ops::BlockIndexer::sparse(static_cast<uint32_t>(sequence.chunk.committed_tokens), sequence.rows, topBlocks);
   const metal::MetalBuffer allKeys = rowsOf<uint16_t>(h.qsaKeys, 0, step.rows, keyWidth);
   if (sparse) {
-    addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows);
+    addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows,
+                          aneQuery_.get());
     ops::BlockIndexer::addProject(step.graph, rowsOf<float>(h.indexerQuery, 0, step.rows, queryWidth),
                                   rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), indexer.queryNorm,
                                   rowsOf<float>(b.ropeCos, 0, step.rows, geometry_.rotaryPairs),
@@ -648,8 +655,8 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Qwen4ExpWeight
 
 std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry,
                                            metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
-                                           uint32_t prefillChunks) {
-  return std::make_unique<Qwen4ExpTarget>(weights, geometry, backend, operators, prefillChunks);
+                                           uint32_t prefillChunks, bool flashAneIndexer) {
+  return std::make_unique<Qwen4ExpTarget>(weights, geometry, backend, operators, prefillChunks, flashAneIndexer);
 }
 
 QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen4ExpLayout &layout, const QwenTargetGeometry &geometry,

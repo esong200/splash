@@ -10,6 +10,7 @@
 
 #include "model/Qwen4Steps.hpp"
 #include "model/QwenTarget.hpp"
+#include "ops/AneQsaQuery.hpp"
 
 #include <cstdint>
 #include <span>
@@ -26,7 +27,7 @@ class Qwen4ExpTarget final : public QwenTarget {
 public:
   // A target whose prefill commands run up to `prefillChunks` chunks.
   Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
-                 const ops::ExecutionPlans &operators, uint32_t prefillChunks);
+                 const ops::ExecutionPlans &operators, uint32_t prefillChunks, bool flashAneIndexer = false);
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
@@ -149,6 +150,7 @@ private:
   std::vector<const Qwen4ExpLayerWeights *> applications_;
   // The step scratch and the inputs the target makes of a step's tokens.
   Qwen4Steps steps_;
+  std::unique_ptr<ops::AneQsaQuery> aneQuery_;
 };
 
 } // namespace splash::model

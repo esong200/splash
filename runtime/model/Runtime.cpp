@@ -21,6 +21,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneQsaQuery.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/PagedAttention.hpp"
@@ -51,6 +52,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -788,8 +790,13 @@ struct Runtime::Impl {
         sampling(geometry.target.vocabularySize),
         targetModel(std::visit(
                         [&](const auto &weights) {
-                          return makeQwenTarget(weights, geometry.target, value.backend, operators,
-                                                geometry.prefillChunks);
+                          if constexpr (std::is_same_v<std::remove_cvref_t<decltype(weights)>, Qwen4ExpWeights>) {
+                            return makeQwenTarget(weights, geometry.target, value.backend, operators,
+                                                  geometry.prefillChunks, value.flashAneIndexer);
+                          } else {
+                            return makeQwenTarget(weights, geometry.target, value.backend, operators,
+                                                  geometry.prefillChunks);
+                          }
                         },
                         value.model.target)),
         draftModel(value.model.draft, value.backend, operators, targetModel->vocabularyProjection(),
@@ -5163,12 +5170,16 @@ namespace {
 // selection's scratch.
 ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFormat stateFormat,
                              const RuntimeGeometry &geometry, const RuntimeGeometry &sharded,
-                             const ops::ExecutionPlans &operators) {
+                             const ops::ExecutionPlans &operators, bool flashAneIndexer) {
   CompositeStateLayout states = descriptor.stateLayout;
   states.target.format = stateFormat;
+  // All sparse-attention layers share one set of query projection surfaces.
+  uint64_t prefill = plannedPrefillBytes(geometry, operators);
+  if (flashAneIndexer && std::holds_alternative<Qwen4ExpLayout>(descriptor.target))
+    prefill = checkedAdd(prefill, ops::AneQsaQuery::plannedBytes(), "prefill scratch");
   const uint64_t tables = decodePageTableBytes(geometry, operators, 1);
   return {states.laneBytes(),
-          plannedPrefillBytes(geometry, operators),
+          prefill,
           plannedDecodeBytes(geometry, operators),
           geometry.target.lanes,
           tables,
@@ -5183,22 +5194,23 @@ ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
                                      const ops::ExecutionPlans &operators,
                                      kv::Format kvFormat,
                                      ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
-                                     bool shardedSelection) {
+                                     bool shardedSelection, bool flashAneIndexer) {
   requireCompatibleModel(model);
   const auto geometry = [&](bool sharded) {
     return RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes, sharded);
   };
-  return memoryPlanOf(model.descriptor, stateFormat, geometry(shardedSelection), geometry(true), operators);
+  return memoryPlanOf(model.descriptor, stateFormat, geometry(shardedSelection), geometry(true), operators,
+                      flashAneIndexer);
 }
 
 ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor, const QwenTargetGeometry &target,
                                      const ops::ExecutionPlans &operators, kv::Format kvFormat,
                                      ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
-                                     bool shardedSelection) {
+                                     bool shardedSelection, bool flashAneIndexer) {
   const auto geometry = [&](bool sharded) {
     return RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes, sharded);
   };
-  return memoryPlanOf(descriptor, stateFormat, geometry(shardedSelection), geometry(true), operators);
+  return memoryPlanOf(descriptor, stateFormat, geometry(shardedSelection), geometry(true), operators, flashAneIndexer);
 }
 
 bool ModelMemoryPlan::holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens, uint32_t &windowTokens) {

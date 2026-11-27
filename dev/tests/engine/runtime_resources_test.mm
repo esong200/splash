@@ -17,6 +17,7 @@
 #include "model/SparseRowStore.hpp"
 #include "model/SsdReaders.hpp"
 #include "model/WorkFormulas.hpp"
+#include "ops/AneQsaQuery.hpp"
 #include "tools/LoadOptions.hpp"
 
 #import <Foundation/Foundation.h>
@@ -171,7 +172,19 @@ void requireArenasPlannedFromTheFiles(metal::MetalBackend &backend, const Runtim
                                          .kv = kv};
         const model::ModelMemoryPlan plan = model::plannedRuntimeMemory(config.model, planned, operators,
                                                                         config.kvFormat, config.stateFormat, parts);
+        const auto indexerPlan = model::plannedRuntimeMemory(config.model, planned, operators, config.kvFormat,
+            config.stateFormat, parts, model::ExecutionLimits::defaultLanes, true, true);
+        const uint64_t indexerBytes = std::holds_alternative<model::Qwen4ExpLayout>(config.model.target)
+                                          ? ops::AneQsaQuery::plannedBytes() : 0;
+        require(indexerPlan.sharedPrefillPlannedAllocatedBytes == plan.sharedPrefillPlannedAllocatedBytes + indexerBytes &&
+                    indexerPlan.sharedDecodePlannedAllocatedBytes == plan.sharedDecodePlannedAllocatedBytes &&
+                    indexerPlan.laneStatePlannedAllocatedBytes == plan.laneStatePlannedAllocatedBytes,
+                config.model.name + ": Flash indexer must reserve one set of shared prefill surfaces only");
         for (const model::LoadedModel *load : loaded) {
+          const auto loadedIndexer = model::plannedRuntimeMemory(*load, operators, config.kvFormat, config.stateFormat,
+              parts, model::ExecutionLimits::defaultLanes, true, true);
+          require(loadedIndexer.sharedPrefillPlannedAllocatedBytes == indexerPlan.sharedPrefillPlannedAllocatedBytes,
+                  config.model.name + ": loaded indexer plan disagrees with files");
           const model::ModelMemoryPlan as =
               model::plannedRuntimeMemory(*load, operators, config.kvFormat, config.stateFormat, parts);
           require(plan.laneStatePlannedAllocatedBytes == as.laneStatePlannedAllocatedBytes &&
@@ -516,6 +529,10 @@ void testPersistentCacheNamespace() {
   RuntimeCacheIdentity tokenMajor = identity('a', "build", kv::Format::Int8), indexed = tokenMajor;
   tokenMajor.kvLayout.valuesTokenMajor = true;
   indexed.kvLayout.indexDimension = 128;
+  auto aneIndexed = indexed;
+  aneIndexed.flashAneIndexer = true;
+  require(persistentCacheNamespace(aneIndexed, model.stateLayout) != persistentCacheNamespace(indexed, model.stateLayout),
+          "the experimental ANE query projection reused the Metal-only prefix cache");
   model::CompositeStateLayout auxiliary = model.stateLayout;
   auxiliary.target.auxiliaryBytes = 9216;
   require(persistentCacheNamespace(tokenMajor, model.stateLayout) != name &&
