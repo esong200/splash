@@ -584,6 +584,7 @@ final class AppState {
     /// opened meanwhile (`ChatStore.stream`).
     func sendDraft() {
         guard canSendDraft, let target else { return }
+        if chats.webResearchEnabled { chats.researchWeb = ResearchWeb.configured(defaults) }
         let message = draft.message, chat = chats.selection
         chats.send(message.text, attachments: message.attachments, to: target) { [weak self] refused in
             self?.draft.restore(refused)
@@ -595,6 +596,7 @@ final class AppState {
     /// Asks the running model again for the open conversation's last answer.
     func retry() {
         guard let target else { return }
+        if chats.webResearchEnabled { chats.researchWeb = ResearchWeb.configured(defaults) }
         chats.retry(with: target) { [weak self] refused in self?.draft.restore(refused) }
     }
 

@@ -104,6 +104,10 @@ struct ChatTarget: Equatable, Sendable {
 /// reply that streams, and until the request is its chat's for good, what it would make of the chat.
 @MainActor @Observable
 final class ChatStore {
+    var webResearchEnabled = false
+    @ObservationIgnored var researchWeb = ResearchWeb()
+    private(set) var researchActivity: [String] = []
+    private(set) var researchConversation: UUID?
     /// The reply that streams: when it was asked for, when the model began to think, and how much
     /// of the prompt it has read, while it reads.
     struct Live: Equatable {
@@ -410,12 +414,18 @@ final class ChatStore {
         let reply = Reply(answer, in: conversation.id)
         self.reply = reply
         let files = attachments
+        let research = webResearchEnabled
+        let web = researchWeb
+        researchActivity = []
+        researchConversation = research ? conversation.id : nil
         replying = Task { [weak self] in
             var drawn = ContinuousClock.now
             var thinking: Date?
             var read: Double?
             do {
-                let deltas = try await ChatClient.reply(to: history, with: server, files: files)
+                let deltas = try await ChatClient.reply(to: history, with: server, files: files, research: research, web: web) { [weak self] activity in
+                    self?.researchActivity.append(activity)
+                }
                 // The server has taken the request: a message is its chat's, unless stopped by then.
                 if previous == nil, !Task.isCancelled { self?.keep() }
                 for try await delta in deltas {
@@ -615,8 +625,19 @@ enum ChatClient {
     /// keepalive once the request has waited 2 s for the engine, as while a model that slept
     /// loads again. So the response's start is the first word no refusal can follow, and it
     /// comes within about 2 s of the server reading the request.
-    static func reply(to messages: [ChatMessage], with server: ChatTarget, files: URL) async throws -> AsyncThrowingStream<Delta, Error> {
+    static func reply(to messages: [ChatMessage], with server: ChatTarget, files: URL,
+                      research: Bool = false, web: any ResearchTools = ResearchWeb(),
+                      activity: @escaping @MainActor @Sendable (String) -> Void = { _ in }) async throws -> AsyncThrowingStream<Delta, Error> {
         let json = try body(messages, effort: server.effort, vision: server.acceptsImages, files: files)
+        if research {
+            let result = try await WebResearch.run(prompt: json, target: server, web: web, activity: activity)
+            try Task.checkCancellation()
+            return AsyncThrowingStream { continuation in
+                continuation.yield(Delta(text: result.answer + result.sources))
+                continuation.finish()
+            }
+        }
+        try Task.checkCancellation()
         let (bytes, response) = try await URLSession.shared.bytes(for: request("v1/chat/completions", json, to: server, timeout: 3600))
         if let status = (response as? HTTPURLResponse)?.statusCode, status != 200 {
             var data = Data()
