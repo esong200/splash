@@ -309,6 +309,7 @@ struct Composer: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable var draft: Draft
     @State private var picking = false
+    @State private var webSettings = false
 
     var body: some View {
         let images = state.server.acceptsImages
@@ -322,6 +323,27 @@ struct Composer: View {
                     Image(systemName: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
                 }
                 .font(.system(size: 12))
+            }
+            if !state.chats.researchActivity.isEmpty,
+               state.chats.answering || (state.chats.selection != nil && state.chats.researchConversation == state.chats.selection) {
+                DisclosureGroup {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(state.chats.researchActivity.enumerated()), id: \.offset) { _, activity in
+                                Text(verbatim: activity)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 160)
+                } label: {
+                    Label(state.chats.researchActivity.last ?? "Web research", systemImage: "globe")
+                        .font(.callout)
+                        .lineLimit(1)
+                }
             }
             if !draft.attachments.isEmpty {
                 Attachments(draft: draft, held: held)
@@ -342,6 +364,25 @@ struct Composer: View {
                         .help("Attach Images or PDFs")
                         .accessibilityLabel("Attach Images or PDFs")
                         .transition(Motion.comingAndGoing)
+                }
+                Button {
+                    state.chats.webResearchEnabled.toggle()
+                } label: {
+                    Label("Web", systemImage: "globe")
+                        .foregroundStyle(state.chats.webResearchEnabled ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                }
+                .accessibilityLabel("Web research")
+                .accessibilityValue(state.chats.webResearchEnabled ? "On" : "Off")
+                .help("Let the model search and read public web pages. Configure a search provider with the adjacent settings button.")
+                .disabled(streaming)
+                Button { webSettings = true } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .accessibilityLabel("Web research settings")
+                .help("Configure web search provider")
+                .popover(isPresented: $webSettings) {
+                    WebSearchSettings()
+                        .environment(state)
                 }
                 EngineSlot()
                 Spacer(minLength: 12)
@@ -436,6 +477,67 @@ struct Composer: View {
 /// secondary color while it leaves room for a reply, orange once it leaves less than the reply
 /// allowance, red once the context cannot hold it; empty, with no help, until the chat's prompt is
 /// first counted. Its help gives the exact figures.
+private struct WebSearchSettings: View {
+    @Environment(AppState.self) private var state
+    @Environment(\.dismiss) private var dismiss
+    @State private var provider = ResearchWeb.Provider.publicSearch
+    @State private var key = ""
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Web Research").font(.headline)
+            Picker("Search provider", selection: $provider) {
+                ForEach(ResearchWeb.Provider.allCases, id: \.rawValue) { provider in
+                    Text(provider.title).tag(provider)
+                }
+            }
+            if provider == .publicSearch {
+                Text("Search pages are opened in an isolated browser, and relevant text and links are returned to the model. No API key is needed. Sites can still require sign-in or a verification challenge.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                SecureField("Search API key", text: $key)
+                Text("Stored in your login Keychain. Sent only to the selected search provider, never to the model. Search providers may charge for requests.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if let problem { Text(problem).font(.callout).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save") {
+                    do {
+                        if provider != .publicSearch {
+                            try Keychain(service: "Splash Web Search", account: provider.rawValue)
+                                .write(key.trimmingCharacters(in: .whitespacesAndNewlines))
+                        }
+                        state.defaults.set(provider.rawValue, forKey: "webSearchProvider")
+                        state.chats.researchWeb = ResearchWeb.configured(state.defaults)
+                        dismiss()
+                    } catch { problem = error.localizedDescription }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(16)
+        .frame(width: 360)
+        .onAppear {
+            provider = ResearchWeb.Provider(rawValue: state.defaults.string(forKey: "webSearchProvider") ?? "") ?? .publicSearch
+            loadKey()
+        }
+        .onChange(of: provider) { loadKey() }
+    }
+
+    private func loadKey() {
+        problem = nil
+        key = ""
+        guard provider != .publicSearch else { return }
+        do { key = try Keychain(service: "Splash Web Search", account: provider.rawValue).read() ?? "" }
+        catch { problem = error.localizedDescription }
+    }
+}
+
 private struct ContextRing: View {
     let usage: ContextUsage?
 
