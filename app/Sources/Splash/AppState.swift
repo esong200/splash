@@ -720,6 +720,7 @@ final class AppState {
     struct ModelFiles: Equatable {
         var projector: String?
         var draft: String?
+        var projectorDisabled = false
     }
 
     /// What each of the model files on this Mac starts with besides, by its path, kept as they
@@ -727,7 +728,8 @@ final class AppState {
     var modelFiles: [String: ModelFiles] = [:] {
         didSet {
             let kept = modelFiles.filter { $0.value != ModelFiles() }
-                .mapValues { ["projector": $0.projector, "draft": $0.draft].compactMapValues { $0 } }
+                .mapValues { ["projector": $0.projector, "draft": $0.draft,
+                              "projectorDisabled": $0.projectorDisabled ? "true" : nil].compactMapValues { $0 } }
             defaults.set(kept, forKey: Preference.localModelFiles)
         }
     }
@@ -735,7 +737,8 @@ final class AppState {
     /// The model files' projector and draft `defaults` keep.
     private static func keptModelFiles(_ defaults: UserDefaults) -> [String: ModelFiles] {
         let kept = defaults.dictionary(forKey: Preference.localModelFiles) as? [String: [String: String]] ?? [:]
-        return kept.mapValues { ModelFiles(projector: $0["projector"], draft: $0["draft"]) }
+        return kept.mapValues { ModelFiles(projector: $0["projector"], draft: $0["draft"],
+                                          projectorDisabled: $0["projectorDisabled"] == "true") }
     }
 
     /// The settings `model` starts with: the launch options it takes, and, for model files on this
@@ -743,7 +746,7 @@ final class AppState {
     func settings(for model: String) -> ServeSettings {
         var settings = options.usable(by: family(of: model))
         let files = modelFiles[model]
-        settings.projector = files?.projector
+        settings.projector = files?.projectorDisabled == true ? nil : files?.projector
         settings.draft = files?.draft
         return settings
     }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 import SystemConfiguration
@@ -87,6 +88,29 @@ struct ServeSettings: Equatable {
 
     /// Whether the server listens on every network this Mac is on, for other devices too.
     var sharesNetwork: Bool { values["--host"] == "0.0.0.0" }
+
+    /// Active non-loopback IPv4 addresses, including each connected network interface.
+    static var localIPAddresses: [String] {
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0, let first = interfaces else { return [] }
+        defer { freeifaddrs(first) }
+        var addresses: Set<String> = []
+        var current: UnsafeMutablePointer<ifaddrs>? = first
+        while let interface = current {
+            defer { current = interface.pointee.ifa_next }
+            let flags = Int32(bitPattern: interface.pointee.ifa_flags)
+            guard flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0,
+                  let address = interface.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET)
+            else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count),
+                           nil, 0, NI_NUMERICHOST) == 0 {
+                let bytes = host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+                addresses.insert(String(decoding: bytes, as: UTF8.self))
+            }
+        }
+        return addresses.sorted()
+    }
 
     /// This Mac's name on its local networks, as Bonjour gives it (`name.local`); nil where it has
     /// none.

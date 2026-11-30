@@ -163,6 +163,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
         }
+        // Xcode runs the Swift package as a standalone executable. Give it the same
+        // foreground window access that the installed app gets from its bundle.
+        if Bundle.main.bundleIdentifier == nil, NSApp.setActivationPolicy(.regular) {
+            NSApp.activate()
+            NSApp.windows.first(where: { $0.isVisible && $0.canBecomeKey })?.makeKeyAndOrderFront(nil)
+        }
         Self.catchTerminate()
         termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         termination?.setEventHandler { [weak self] in

@@ -115,6 +115,10 @@ private struct ServerSections: View {
                 } footer: {
                     otherModels
                 }
+                if let model = state.installed.first(where: { $0.id == state.selection }), model.local && model.gguf {
+                    VisionProjector(model: model)
+                }
+                NetworkHosting()
                 LaunchOptions(advanced: advanced)
             }
             GroupedSection {
@@ -645,9 +649,83 @@ private struct WarmupRow: View {
     }
 }
 
-/// A model on this Mac, to pick for Start: its name, and under it its Hugging Face ID, which tells its
-/// variants apart, and its size; what the server does with it and the check of the one picked at
-/// the right.
+/// The selected local GGUF model's projector, kept independently of whether its next start uses it.
+private struct VisionProjector: View {
+    @Environment(AppState.self) private var state
+    let model: InstalledModel
+
+    var body: some View {
+        let files = state.modelFiles[model.id] ?? AppState.ModelFiles()
+        GroupedSection {
+            Toggle("Enable vision projector", isOn: Binding(
+                get: { files.projector != nil && !files.projectorDisabled && !state.settings(for: model.id).textOnly },
+                set: { enabled in
+                    if enabled && files.projector == nil {
+                        chooseProjector()
+                    } else {
+                        state.modelFiles[model.id, default: AppState.ModelFiles()].projectorDisabled = !enabled
+                        if enabled { state.options["--language-only"] = nil }
+                    }
+                }
+            ))
+            // This row has multiple lines; the shared labeled style reserves one control line.
+            HStack(alignment: .top, spacing: 16) {
+                Text("Projector file")
+                Spacer(minLength: 0)
+                VStack(alignment: .trailing, spacing: 8) {
+                    Text(files.projector ?? "No projector selected")
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                    HStack {
+                        Button(files.projector == nil ? "Choose…" : "Change…") { chooseProjector() }
+                        if files.projector != nil {
+                            Button("Remove") {
+                                state.modelFiles[model.id]?.projector = nil
+                                state.modelFiles[model.id]?.projectorDisabled = false
+                            }
+                        }
+                    }
+                }
+            }
+            if let path = files.projector, !FileManager.default.fileExists(atPath: path) {
+                Label("The selected projector file is missing. Choose its current location.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if state.server.phase == .ready, state.server.model == model.id {
+                Text(state.server.acceptsImages ? "The running model accepts images." : "The running model is text only.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            SectionTitle(text: "Vision")
+        } footer: {
+            Text("Choose a matching mmproj GGUF file for this model. The selection and enable switch are saved per model. Enabling vision turns off Text only. Start the model or choose Restart to Apply to use the change.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func chooseProjector() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = UTType(filenameExtension: "gguf").map { [$0] } ?? []
+        panel.directoryURL = model.id.hasSuffix(".gguf")
+            ? URL(filePath: model.id).deletingLastPathComponent() : URL(filePath: model.id)
+        panel.prompt = "Choose"
+        panel.message = "Choose the matching vision projector for this model, such as mmproj-BF16.gguf."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        state.modelFiles[model.id, default: AppState.ModelFiles()].projector = url.path
+        state.modelFiles[model.id]?.projectorDisabled = false
+        state.options["--language-only"] = nil
+    }
+}
+
+/// A model on this Mac, with its identity, selection and running status.
 private struct ModelRow: View {
     @Environment(AppState.self) private var state
     let model: InstalledModel
@@ -659,7 +737,7 @@ private struct ModelRow: View {
         let selected = state.selection == model.id
         let files = state.modelFiles[model.id]
         // A projector, which Text only leaves out of the start, says so.
-        let projector = files?.projector.map { _ in state.settings(for: model.id).textOnly ? "projector off (Text only)" : "with projector" }
+        let projector = files?.projector.map { _ in state.settings(for: model.id).passedProjector == nil ? "projector off" : "with projector" }
         let detail = ([model.id, model.missing ? "Not found" : model.bytes.map(Format.size), projector,
                        files?.draft.map { _ in "with draft" }] as [String?])
             .compactMap { $0 }.joined(separator: " · ")
@@ -760,6 +838,8 @@ private struct ModelRow: View {
         panel.message = "Choose the GGUF vision projector of this model, such as mmproj-BF16.gguf."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         state.modelFiles[model.id, default: AppState.ModelFiles()].projector = url.path
+        state.modelFiles[model.id]?.projectorDisabled = false
+        state.options["--language-only"] = nil
     }
 
     /// Asks for the folder of the DFlash2 draft the model files start with.
