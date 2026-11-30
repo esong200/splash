@@ -24,7 +24,7 @@ struct LaunchOptions: View {
                 .onChange(of: advanced) { if advanced { row.scrollToTop() } else { row.stop() } }
             if advanced {
                 ForEach(LaunchOption.Section.allCases.dropFirst(), id: \.self) { section in
-                    let options = Self.options(section, for: family)
+                    let options = Self.options(section, for: family).filter { !NetworkHosting.flags.contains($0.flag) }
                     if !options.isEmpty {
                         // A band across the card, as a list groups its rows, so that each part
                         // reads as one.
@@ -81,6 +81,108 @@ struct LaunchOptions: View {
     /// The options of `section` the models of `family` can use.
     nonisolated static func options(_ section: LaunchOption.Section, for family: ModelFamily) -> [LaunchOption] {
         LaunchOption.all.filter { $0.section == section && family.uses($0.flag) }
+    }
+}
+
+/// Uses the existing launch settings and Keychain field; connection details always describe
+/// the running server, even while the next launch's settings are being edited.
+struct NetworkHosting: View {
+    @Environment(AppState.self) private var state
+
+    @State private var addresses: [String] = []
+
+    static let flags: Set<String> = ["--host", "--port", "--api-key"]
+
+    var body: some View {
+        let family = state.family(of: state.selection)
+        let settings = state.server.settings
+        GroupedSection {
+            Toggle("Serve on the local network", isOn: Binding(
+                get: { state.options.sharesNetwork },
+                set: { state.options["--host"] = $0 ? "0.0.0.0" : nil }
+            ))
+            ForEach(Self.controls) { option in
+                OptionRow(option: option, family: family)
+                if option.flag == "--port" {
+                    let active = state.server.running
+                    let connection = active ? settings : state.options
+                    if connection.sharesNetwork {
+                        ForEach(addresses, id: \.self) { address in
+                            HostingAddress(title: active ? "LAN API URL" : "LAN API URL after starting",
+                                           value: "http://\(address):\(connection.port)/v1/")
+                        }
+                        if addresses.isEmpty {
+                            Text("No LAN IPv4 address detected. Connect this Mac to Wi-Fi or Ethernet.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if state.options.sharesNetwork {
+                Text("Devices on the same network can use this model. Set an API key to control access. Connections use HTTP.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if state.server.phase == .ready {
+                if settings.sharesNetwork, ServeSettings.localName != nil {
+                    HostingAddress(title: "LAN API URL", value: settings.address().appending(path: "v1").absoluteString)
+                    if settings["--no-webui"] != "true" {
+                        HostingAddress(title: "Browser chat", value: settings.address().absoluteString)
+                    }
+                } else if settings.sharesNetwork {
+                    Text("This Mac has no local host name. Connect using its LAN IP address and port \(settings.port).")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                HostingAddress(title: "Same-Mac API URL", value: settings.url.appending(path: "v1").absoluteString)
+                if let model = state.server.model {
+                    HostingAddress(title: "Model ID", value: model.hasPrefix("/") ? ServeSettings.localID(model) : model)
+                }
+                Text(settings.sharesNetwork ? "Listening on the network" : "Listening on this Mac only")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if settings.sharesNetwork {
+                    Text(settings.apiKey == nil ? "The running server does not require an API key." : "Use the API key configured when this server started.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            SectionTitle(text: "Local Network")
+        } footer: {
+            Text("Changes apply the next time the model starts. If it is running, choose Restart to Apply. In another device’s client, choose OpenAI Compatible and enter the LAN API URL, model ID, and API key. Allow incoming connections in macOS if prompted.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .task {
+            while !Task.isCancelled {
+                addresses = ServeSettings.localIPAddresses
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            }
+        }
+    }
+
+    private static let controls = LaunchOption.all.filter { flags.contains($0.flag) && $0.flag != "--host" }
+}
+
+private struct HostingAddress: View {
+    let title: LocalizedStringKey
+    let value: String
+
+    var body: some View {
+        LabeledContent {
+            HStack {
+                Text(verbatim: value)
+                    .textSelection(.enabled)
+                    .font(.callout.monospaced())
+                Button("Copy", systemImage: "doc.on.doc") { NSPasteboard.put(value) }
+                    .labelStyle(.iconOnly)
+                    .help("Copy \(value)")
+            }
+        } label: {
+            Text(title)
+        }
     }
 }
 

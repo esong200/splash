@@ -646,6 +646,16 @@ struct AppStateTests {
         defer { again.quit() }
         #expect(again.modelFiles["/m/q.gguf"] == AppState.ModelFiles(projector: "/m/mmproj.gguf", draft: "/m/draft"))
         #expect(state.settings(for: "/m/q.gguf").projector == "/m/mmproj.gguf" && state.settings(for: "a/b").projector == nil)
+        state.modelFiles["/m/q.gguf"]?.projectorDisabled = true
+        #expect(state.settings(for: "/m/q.gguf").projector == nil)
+        let disabled = fake.state()
+        defer { disabled.quit() }
+        #expect(disabled.modelFiles["/m/q.gguf"]?.projector == "/m/mmproj.gguf")
+        #expect(disabled.modelFiles["/m/q.gguf"]?.projectorDisabled == true)
+        #expect(disabled.settings(for: "/m/q.gguf").projector == nil)
+        #expect(disabled.settings(for: "/m/q.gguf").draft == "/m/draft")
+        state.modelFiles["/m/q.gguf"]?.projectorDisabled = false
+        #expect(state.settings(for: "/m/q.gguf").passedProjector == "/m/mmproj.gguf")
         state.modelFiles["/m/q.gguf"]?.projector = nil
         #expect(state.modelFiles["/m/q.gguf"] == AppState.ModelFiles(draft: "/m/draft"))
         state.removeLocal("/m/q.gguf")
