@@ -807,6 +807,7 @@ final class AppState {
         var draft: String?
         var lora: String?
         var chatTemplate: String?
+        var projectorDisabled = false
     }
 
     var modelFiles: [String: ModelFiles] = [:] {
@@ -814,7 +815,8 @@ final class AppState {
             guard oldValue != modelFiles else { return }
             let kept = modelFiles.filter { $0.value != ModelFiles() }.mapValues {
                 ["projector": $0.projector, "draft": $0.draft, "lora": $0.lora,
-                 "chatTemplate": $0.chatTemplate].compactMapValues { $0 }
+                 "chatTemplate": $0.chatTemplate,
+                 "projectorDisabled": $0.projectorDisabled ? "true" : nil].compactMapValues { $0 }
             }
             defaults.set(kept, forKey: Preference.localModelFiles)
             if localModels.contains(where: { oldValue[$0] != modelFiles[$0] }) { refresh() }
@@ -824,7 +826,8 @@ final class AppState {
     private static func keptModelFiles(_ defaults: UserDefaults) -> [String: ModelFiles] {
         let kept = defaults.dictionary(forKey: Preference.localModelFiles) as? [String: [String: String]] ?? [:]
         return kept.mapValues {
-            ModelFiles(projector: $0["projector"], draft: $0["draft"], lora: $0["lora"], chatTemplate: $0["chatTemplate"])
+            ModelFiles(projector: $0["projector"], draft: $0["draft"], lora: $0["lora"], chatTemplate: $0["chatTemplate"],
+                       projectorDisabled: $0["projectorDisabled"] == "true")
         }
     }
 
@@ -878,7 +881,7 @@ final class AppState {
     private func requestedSettings(for model: String) -> ServeSettings {
         var settings = options
         let files = modelFiles[model]
-        if model.hasPrefix("/") { settings.projector = files?.projector }
+        if model.hasPrefix("/") { settings.projector = files?.projectorDisabled == true ? nil : files?.projector }
         settings.draft = files?.draft
         settings.lora = files?.lora
         settings.chatTemplate = files?.chatTemplate
