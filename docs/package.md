@@ -196,7 +196,10 @@ installed models, they also drive the app end to end and, with
 
 ### Updates
 
-The app updates itself with [Sparkle](https://sparkle-project.org), the
+`make app` and `make dmg` build local copies with update checks disabled.
+Rebuild from your checkout to apply local changes.
+
+Official releases built with `make release-app` update themselves with [Sparkle](https://sparkle-project.org), the
 release `app/Package.swift` pins. It checks the appcast of the latest GitHub
 release, `https://github.com/incoai/splash/releases/latest/download/appcast.xml`
 (`APPCAST_URL` in `dev/tools/package_app.py`), a URL every app shipped keeps,
