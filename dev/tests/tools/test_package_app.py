@@ -138,6 +138,13 @@ class PackageAppTests(unittest.TestCase):
                 ["Contents"],
             )
 
+    def test_local_builds_omit_the_release_update_configuration(self):
+        with mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", "release-key"):
+            info = package_app.info_plist("1.5.0", "1600", "26.4", updates=False)
+        self.assertNotIn("SUFeedURL", info)
+        self.assertNotIn("SUPublicEDKey", info)
+        self.assertNotIn("SUVerifyUpdateBeforeExtraction", info)
+
     def test_the_updater_checks_only_with_the_release_keys_public_half(self):
         # Without SUPublicEDKey the app leaves Sparkle off (Updates.swift);
         # with it, Sparkle checks a download's signature before it opens it.

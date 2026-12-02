@@ -64,14 +64,9 @@ const markdown = (() => {
     };
   }
 
-  // Math as the model wrote it, \( \), \[ \] or $$ $$ around it: the page draws no formulas, and
-  // Markdown takes their backslashes for escapes and their * and _ for emphasis, which breaks
-  // them. Each is its text whole, its marks with it, in code's type; a line that starts with one
-  // is a block of it to the line that ends it, or, while that has not come, to the end of its
-  // paragraph, so that a formula that streams draws as one from its first line. A single $ is
-  // left alone, as prices take it, and so is a $$ with another $ beside it, as a tier of price
-  // writes it ($$$).
-  const mathMarks = [['$$', '$$'], ['\\[', '\\]'], ['\\(', '\\)']];
+  // Protect math from Markdown before converting it to native MathML. Single-dollar
+  // expressions require non-space boundaries and cannot end before a price's digit.
+  const mathMarks = [['$$', '$$'], ['\\[', '\\]'], ['\\(', '\\)'], ['$', '$']];
 
   // Whether `src` holds `mark` at `at` as a mark: a $$ with no $ beside it, or another mark.
   const markAt = (src, at, mark) =>
@@ -82,6 +77,7 @@ const markdown = (() => {
       const marks = mathMarks.find(([open]) => markAt(state.src, state.pos, open));
       if (!marks) return false;
       const [open, close] = marks;
+      if (open === '$' && (/\s/.test(state.src[state.pos + 1] ?? ' ') || /[\d$]/.test(state.src[state.pos + 1] ?? ''))) return false;
       const from = state.pos + open.length;
       // An open mark after the text's last close mark has none. Where that is, kept on the text's
       // inline state, makes a paragraph of open marks that never close cost one search, not one
@@ -89,7 +85,9 @@ const markdown = (() => {
       const last = state.mathLast ??= {};
       last[close] ??= state.src.lastIndexOf(close);
       if (from > last[close]) return false;
-      const end = state.src.indexOf(close, from);
+      let end = state.src.indexOf(close, from);
+      while (end >= 0 && state.src[end - 1] === '\\') end = state.src.indexOf(close, end + close.length);
+      if (open === '$' && (end < 0 || /\s/.test(state.src[end - 1]) || /[\d$]/.test(state.src[end + 1] ?? '') || state.src.slice(state.pos, end).includes('\n'))) return false;
       if (end <= from || end + close.length > state.posMax) return false;
       if (!markAt(state.src, end, close)) return false;
       if (!silent) state.push('math_inline', 'code', 0).content = state.src.slice(state.pos, end + close.length);
@@ -123,8 +121,23 @@ const markdown = (() => {
       token.block = true;
       return true;
     }, {alt: ['paragraph', 'reference', 'blockquote', 'list']});
-    parser.renderer.rules.math_inline = (tokens, index) => `<code class="math">${escape(tokens[index].content)}</code>`;
-    parser.renderer.rules.math_block = (tokens, index) => `<pre class="math">${escape(tokens[index].content)}</pre>\n`;
+    parser.renderer.rules.math_inline = (tokens, index) => formula(tokens[index].content, false);
+    parser.renderer.rules.math_block = (tokens, index) => formula(tokens[index].content, true) + '\n';
+  }
+
+  // Native MathML needs no remote fonts, inline styles, or relaxed page policy.
+  // Incomplete streamed expressions and unsupported commands stay readable as source.
+  function formula(source, block) {
+    const text = source.trim();
+    const marks = mathMarks.find(([open, close]) => text.startsWith(open) && text.endsWith(close) && text.length > open.length + close.length);
+    if (marks && window.katex && source.length < 10000) {
+      try {
+        const body = text.slice(marks[0].length, -marks[1].length);
+        return window.katex.renderToString(body, {output: 'mathml', displayMode: block,
+          throwOnError: true, trust: false, maxExpand: 200, maxSize: 20, strict: 'error'});
+      } catch {}
+    }
+    return block ? `<pre class="math">${escape(source)}</pre>` : `<code class="math">${escape(source)}</code>`;
   }
 
   function configured(parser) {

@@ -104,8 +104,8 @@ extension TranscriptTests {
         #expect(Array(counts.dropFirst(15)) == [0, 0, 1, 0, 1, 2], "\(counts)")
     }
 
-    /// A formula shows as the model wrote it, in code's type: \( \), \[ \] and $$ $$ keep their
-    /// backslashes, and their * and _ are no emphasis; a price's $ and a tier's $$$ stay text. A
+    /// Formulas render as MathML without Markdown interpreting their operators.
+    /// Prices and tiers stay text; incomplete streamed formulas retain their source. A
     /// block that streams is one from its first line, never a paragraph first; a line of prose
     /// that only starts with $$ takes its paragraph, not the rest of the reply.
     @Test func mathShowsAsTheModelWroteIt() async throws {
@@ -113,12 +113,12 @@ extension TranscriptTests {
             const box = document.createElement('div')
             const same = (selector, text) => [...box.querySelectorAll(selector)].map(element => element.textContent)
               .join('|') === text ? 1 : 0
-            markdown.draw(box, 'So \\(a*b*c_d_e\\) and $$x_1 * y_1$$, for $5 and $10.\n\n\\[\n\\sum_i x_i * y_i\n\\]')
-            const whole = [same('code.math', '\\(a*b*c_d_e\\)|$$x_1 * y_1$$'), same('pre.math', '\\[\n\\sum_i x_i * y_i\n\\]'),
+            markdown.draw(box, 'So \\(a*b*c_d\\) and $$x_1 * y_1$$, for $5 and $10.\n\n\\[\n\\sum_i x_i * y_i\n\\]')
+            const whole = [box.querySelectorAll('math:not([display="block"])').length === 2 ? 1 : 0, box.querySelectorAll('math[display="block"]').length === 1 ? 1 : 0,
                            box.querySelectorAll('em').length, box.textContent.includes('for $5 and $10.') ? 1 : 0]
             const frames = ['Then:\n\n$$', 'Then:\n\n$$\n\\frac{a*b}{c', 'Then:\n\n$$\n\\frac{a*b}{c}\n$$'].map(text => {
               markdown.draw(box, text, true)
-              return same('pre.math', text.slice('Then:\n\n'.length)) + box.querySelectorAll('em').length * 10
+              return (box.querySelector('math') ? 1 : same('pre.math', text.slice('Then:\n\n'.length))) + box.querySelectorAll('em').length * 10
             })
             markdown.draw(box, '$$ is the shell process ID.\n\nAnother *paragraph*.')
             const prose = [box.querySelectorAll('pre.math').length, box.querySelectorAll('em').length]
@@ -150,6 +150,21 @@ extension TranscriptTests {
             return searches
             """#, as: Int.self)
         #expect(searches == 2)
+    }
+
+    @Test func inlineDollarMathPreservesPricesAndCode() async throws {
+        let checks = try await drawn(#"""
+            const box = document.createElement('div')
+            markdown.draw(box, 'Time $O(n)$, space $O(k)$, and $i \\ge k - 1$. Costs $5 and $10. Escaped \\$x\\$. Code `$O(n)$`.\n\n```text\n$O(n)$\n```')
+            const first = [box.querySelectorAll('math').length,
+              box.querySelector('mo')?.textContent === '(' ? 1 : 0,
+              box.textContent.includes('Costs $5 and $10.') ? 1 : 0,
+              [...box.querySelectorAll('code')].filter(code => code.textContent === '$O(n)$').length,
+              box.textContent.includes('Escaped $x$.') ? 1 : 0]
+            markdown.draw(box, '$\\unknowncommand{x}$')
+            return [...first, box.querySelectorAll('math').length, box.textContent.includes('unknowncommand') ? 1 : 0]
+            """#) ?? []
+        #expect(checks == [3, 1, 1, 2, 1, 0, 1], "\(checks)")
     }
 
     /// A code block's copy button, clicked while its reply streams, keeps its check for its time:
