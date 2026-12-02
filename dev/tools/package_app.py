@@ -88,16 +88,19 @@ def build_number(commit="HEAD"):
     return git("rev-list", "--count", commit)
 
 
-def info_plist(version, build, macos_min):
+def info_plist(version, build, macos_min, *, updates=True):
     """The app's Info.plist. Sparkle reads its keys: the appcast; once there is
     a release key, its public half and SUVerifyUpdateBeforeExtraction, for
     Sparkle to check a download's signature before it mounts the disk image,
     not after; and, left out, SUEnableAutomaticChecks, for Sparkle to ask on
-    the second launch whether to check by itself."""
-    sparkle = {"SUFeedURL": APPCAST_URL}
-    if SPARKLE_PUBLIC_KEY:
-        sparkle["SUPublicEDKey"] = SPARKLE_PUBLIC_KEY
-        sparkle["SUVerifyUpdateBeforeExtraction"] = True
+    the second launch whether to check by itself. Local builds omit these keys
+    so an official update cannot replace local changes."""
+    sparkle = {}
+    if updates:
+        sparkle["SUFeedURL"] = APPCAST_URL
+        if SPARKLE_PUBLIC_KEY:
+            sparkle["SUPublicEDKey"] = SPARKLE_PUBLIC_KEY
+            sparkle["SUVerifyUpdateBeforeExtraction"] = True
     return {
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleName": "Splash",
@@ -198,7 +201,7 @@ def add_sparkle(frameworks, framework):
     (copy / "XPCServices").unlink()
 
 
-def assemble(app, products, version, macos_min):
+def assemble(app, products, version, macos_min, *, updates=True):
     """Lay out app: the executable, Sparkle.framework in Frameworks, where the
     executable's rpath finds it (app/Package.swift), Info.plist, the icon, the
     app's resource bundle and, in Resources/splash, the runtime build_runtime
@@ -208,7 +211,7 @@ def assemble(app, products, version, macos_min):
     shutil.copy2(products / "Splash", contents / "MacOS/Splash")
     add_sparkle(contents / "Frameworks", products / "Sparkle.framework")
     with (contents / "Info.plist").open("wb") as stream:
-        plistlib.dump(info_plist(version, build_number(), macos_min), stream)
+        plistlib.dump(info_plist(version, build_number(), macos_min, updates=updates), stream)
     runtime = contents / "Resources/splash"
     runtime.mkdir(parents=True)
     copy_resources(products, contents / "Resources")
@@ -301,13 +304,13 @@ def build_image(app, image, identity):
         temporary_image.replace(image)
 
 
-def build_app(dist, version, macos_min, identity):
+def build_app(dist, version, macos_min, identity, *, updates=True):
     """Build dist/Splash.app, signed with identity, and return it."""
     products = build_products()
     app = dist / "Splash.app"
     with tempfile.TemporaryDirectory(prefix=".package-app-", dir=dist) as temporary:
         bundle = Path(temporary) / app.name
-        assemble(bundle, products, version, macos_min)
+        assemble(bundle, products, version, macos_min, updates=updates)
         signed = sign(bundle, identity)
         check_signed(bundle)
         if app.exists():
@@ -340,7 +343,7 @@ def main(argv=None):
     image = dist / f"Splash-{args.version}.dmg"
     if args.target == "dmg" and image.exists():
         parser.error(f"release already exists: {image}")
-    app = build_app(dist, args.version, args.macos_min, args.sign)
+    app = build_app(dist, args.version, args.macos_min, args.sign, updates=False)
     if args.target == "app":
         return
     build_image(app, image, args.sign)
