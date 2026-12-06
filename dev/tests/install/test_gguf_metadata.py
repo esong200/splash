@@ -743,6 +743,25 @@ class GgufMetadataTests(unittest.TestCase):
                     family_config(family, "draft/config.json"),
                 )
 
+    def test_bf16_gguf_is_admitted_for_qwen4_and_flash_next(self):
+        name = "model-BF16.gguf"
+        for family in (QWEN4, FLASH_NEXT):
+            with self.subTest(family=family.name):
+                source = self.root / family.name
+                source.mkdir()
+                tensors = [
+                    (tensor, extents, kind if kind == GGML["F32"] else GGML["BF16"])
+                    for tensor, extents, kind in tensor_table(family)
+                ]
+                write_target(
+                    source / name, fixture(native=True, family=family), tensors
+                )
+                repo = hub.Repository.local_directory(source)
+                with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                    scratch = Path(scratch)
+                    target = upstream.gguf_target(repo, [name], Path(scratch))
+                    self.assertEqual(target.family, family)
+
     def test_a_start_gives_an_older_record_what_weights_auto_changes(self):
         fake = self.gguf_repository()
         chosen = selection(self.root, GGUF_REPO + ":Q4_K_M", language_only=True)
