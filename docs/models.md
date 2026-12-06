@@ -20,8 +20,9 @@ configuration, so a model of no family Splash serves is told so whatever its
 tower, and the check runs again with the draft's `config.json` once the
 family's draft is chosen.
 A GGUF that holds most of its values unquantized is refused first
-(`gguf.require_quantized`, [GGUF targets](#gguf-targets)), and a model the
-engine refuses with its reason; no weight file is downloaded for either. An MLX
+(`gguf.require_quantized`, [GGUF targets](#gguf-targets)), except that
+Qwen4-35B-A3B may use a BF16 GGUF once the engine verifies its configuration
+and tensors. A model the engine refuses is reported with its reason. An MLX
 target's tensor shapes are checked only when the model loads; an MLX vision
 tower's weights, which must not be quantized (`VisionLoader.cpp`), once its
 files have downloaded ([Vision](#vision)) and at every load.
@@ -439,13 +440,11 @@ Q8_0 under `--weights auto`, and with `--weights original`, the default, its pla
 stored, with an FP32 scale of 1 per 256 values ([16-bit
 weights](#16-bit-weights)); the staged tiles round each value once to half, the
 Apple9 register tile reads BF16 exactly and takes no F16, so a projection with
-an F16 weight stages there. Whole-BF16 and F16 models are not a target: before
-any weight download, and before the engine's model check, the installer
-refuses a GGUF whose BF16, F16 and F32 tensors hold more of its values than
-its quantized ones (`gguf.require_quantized`), with one message that asks for
-a quantized variant. A whole-BF16 file with its token table quantized is still
-refused; these files pass, and so does a MoE whose routed experts alone are
-quantized. The native loader does not check this.
+an F16 weight stages there. The installer refuses a GGUF whose BF16, F16 and
+F32 tensors hold more of its values than its quantized ones
+(`gguf.require_quantized`). Qwen4-35B-A3B also accepts a GGUF containing BF16
+and optional F32 tensors once the engine verifies its family and tensor
+layout. These checks run before any weight download.
 
 Routed experts of BF16 or F16 values load as MXFP8 where every 32 of their
 values are exactly an MXFP8 block's (an E8M0 power of two times E4M3 values),

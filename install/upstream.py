@@ -699,20 +699,28 @@ def gguf_target(repo, names, scratch, *, projector=None):
     # The first part's metadata describes the model. Of a later part's
     # metadata the engine decodes split.no alone, which its model check
     # finds in the header written here, and the inspection decodes none.
-    # Once a later part's header is written, all that is kept of the part is
-    # how many values its float and its quantized tensors hold
-    # (tensor_values).
+    # Keep each part's float and quantized value counts and the tensor types
+    # needed to identify BF16 Qwen4 candidates.
     first, counts = None, []
+    tensor_types = set()
     for link, part in zip(linked, names, strict=True):
         with repo.open(part) as stream:
             header = gguf.Metadata(stream, tensors=True, values=first is None)
         (target / link).write_bytes(header.raw)
         first = first or header
         counts.append(gguf.tensor_values(header))
+        if first.values.get("general.architecture") == "qwen4exp":
+            tensor_types.update(gguf.TENSOR_TYPES.get(kind) for kind in header.tensors.values())
     config = scratch / "config.json"
     config.write_bytes(models.json_bytes(gguf.model_config(first)))
-    gguf.require_quantized(counts)
+    bf16_candidate = "BF16" in tensor_types and tensor_types <= {"BF16", "F32"}
+    if not bf16_candidate:
+        gguf.require_quantized(counts)
     family = check_model("gguf", "none", config, gguf_headers=target)
+    # Flash-Next shares this GGUF architecture. Only the engine-confirmed
+    # Qwen4-35B-A3B family can use the BF16 exception.
+    if bf16_candidate and family.name != "Qwen4-35B-A3B":
+        gguf.require_quantized(counts)
     vision_format = "none"
     if projector is not None and family.vision:
         name, vision_header = projector(repo, family)
