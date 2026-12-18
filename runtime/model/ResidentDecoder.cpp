@@ -50,13 +50,13 @@ struct ResidentDecoder::Sequence final {
         ignoreEos(request.flags & RequestIgnoreEndOfSequence),
         tools(std::ranges::find(request.prompt, kTools) != request.prompt.end()),
         thinking(!request.prompt.empty() && request.prompt.back() == kThink),
-        images(!request.images.empty()), scoreTokens(request.scoreTokens.begin(), request.scoreTokens.end()) {
+        scoreTokens(request.scoreTokens.begin(), request.scoreTokens.end()) {
     if (request.thinkingBudget) budget = *request.thinkingBudget;
   }
 
   SamplingParameters sampling;
   std::mt19937_64 random;
-  bool constrained, ignoreEos, tools, thinking, images;
+  bool constrained, ignoreEos, tools, thinking;
   std::optional<ThinkingBudget> budget;
   uint32_t prefill = 0, limit = 0, generated = 0;
   std::vector<uint32_t> mask, scoreTokens;
@@ -76,7 +76,7 @@ struct ResidentDecoder::Sequence final {
   }
 
   bool predicts() const {
-    if (constrained || images || limit <= 1) return false;
+    if (constrained || limit <= 1) return false;
     if (!sampling.temperature) return true;
     return !hasPenalties() && !budget;
   }
@@ -386,6 +386,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     } else if (last && s.constrained && s.mask.empty()) result.nextDecodeStage = DecodeStage::ApplyInitialMask;
     return step;
   }
+  // All prompt commands have finished. Both caches now own their image
+  // context, so verification never has to walk the Pixtral rows.
+  if (model_.length() == s.prefill) model_.dropImages();
   if (s.constrained && s.mask.empty()) throw std::logic_error("target decode without a mask");
   std::optional<uint32_t> token;
   if (s.pendingToken) {

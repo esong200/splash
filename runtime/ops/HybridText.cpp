@@ -279,7 +279,8 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
 
 void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
                          const MetalBuffer &ids, const MetalBuffer &embedding, const MetalBuffer &hidden,
-                         uint32_t offset, uint32_t rows, bool cacheOnly) const {
+                         uint32_t offset, uint32_t rows, bool cacheOnly,
+                         std::span<const PredictionImage> images) const {
   if (!rows || rows > capacity_ || uint64_t{offset} + rows > context_)
     throw std::invalid_argument("invalid prediction range");
   requireBytes(ids, rows * 4, "prediction tokens");
@@ -288,6 +289,14 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
   for (const auto &weight : {w.normE, w.normH, w.attentionNorm, w.shortcutNorm, w.ffnNorm, w.outputNorm})
     requireBytes(weight, WIDE_WIDTH * 2, "prediction norm");
   graph.add("prediction_pair", {ids, embedding, hidden, w.normE, w.normH, expanded_}, {2, rows, 1});
+  // Only the embedding half of a pair is visual. Its hidden half already
+  // contains the target readout of the preceding position.
+  for (const auto &image : images) {
+    if (!cacheOnly || !image.count || image.first >= rows || image.count > rows - image.first)
+      throw std::invalid_argument("invalid prediction image range");
+    requireBytes(image.embeddings, uint64_t{image.count} * WIDE_WIDTH * 2, "prediction image embeddings");
+    graph.add("prediction_image", {image.embeddings, w.normE, expanded_}, image.first, {image.count, 1, 1});
+  }
   project(graph, w.projection, expanded_, prediction, rows);
   auto norm = [&](MetalBuffer weight, MetalBuffer out) {
     graph.add("prediction_norm", {prediction, weight, out}, {rows, 1, 1});

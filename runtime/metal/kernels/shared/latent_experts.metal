@@ -831,6 +831,15 @@ kernel void name(device bfloat *x [[buffer(0)]], device const uchar *weight [[bu
 LATENT_BATCH(latent_expand_batch, true)
 LATENT_BATCH(latent_contract_batch, false)
 
+inline void prediction_rms(device const bfloat *x, device const bfloat *norm, device bfloat *out,
+                           threadgroup float *partial, uint tid, uint lane, uint sg) {
+  float square = 0;
+  for (uint c = tid; c < WIDE_WIDTH; c += 256) square += float(x[c]) * float(x[c]);
+  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
+  for (uint c = tid; c < WIDE_WIDTH; c += 256)
+    out[c] = bfloat(float(x[c]) * scale * float(norm[c]));
+}
+
 // Prediction pairs the next embedding with the preceding target readout.
 // Both halves have their own RMS scale.
 kernel void prediction_pair(device const uint *tokens [[buffer(0)]], device const bfloat *table [[buffer(1)]],
@@ -841,11 +850,15 @@ kernel void prediction_pair(device const uint *tokens [[buffer(0)]], device cons
   threadgroup float partial[8];
   device const bfloat *x = group.x ? hidden + group.y * WIDE_WIDTH : table + tokens[group.y] * WIDE_WIDTH;
   device const bfloat *norm = group.x ? norm_h : norm_e;
-  float square = 0;
-  for (uint c = tid; c < WIDE_WIDTH; c += 256) square += float(x[c]) * float(x[c]);
-  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
-  for (uint c = tid; c < WIDE_WIDTH; c += 256)
-    pair[(2 * group.y + group.x) * WIDE_WIDTH + c] = bfloat(float(x[c]) * scale * float(norm[c]));
+  prediction_rms(x, norm, pair + (2 * group.y + group.x) * WIDE_WIDTH, partial, tid, lane, sg);
+}
+
+kernel void prediction_image(device const bfloat *pixels [[buffer(0)]], device const bfloat *norm_e [[buffer(1)]],
+                             device bfloat *pair [[buffer(2)]], constant uint &first [[buffer(3)]],
+                             uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partial[8];
+  prediction_rms(pixels + row * WIDE_WIDTH, norm_e, pair + 2 * (first + row) * WIDE_WIDTH, partial, tid, lane, sg);
 }
 
 kernel void prediction_norm(device const bfloat *row [[buffer(0)]], device const bfloat *norm [[buffer(1)]],

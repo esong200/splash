@@ -475,12 +475,21 @@ struct NemoChonk::Impl final {
       }
     }
     text.embed(graph, ids, weights.embedding, rows);
+    // The first prompt token has no preceding target readout. Later chunks
+    // carry it in readout[0], even when a chunk cuts through an image row.
+    const uint32_t skip = used ? 0 : 1;
+    std::vector<ops::PredictionImage> predictionImages;
     for (const auto &image : images) {
       const auto begin = std::max(used, image.offset);
       const auto end = std::min(used + rows, image.offset + image.count);
       if (begin >= end) continue;
       auto part = backend.view(image.embeddings, (begin - image.offset) * rowBytes, (end - begin) * rowBytes);
       ops::Pixtral::inject(graph, part, text.streams, begin - used, end - begin);
+      const auto first = std::max(begin, used + skip);
+      if (predict && first < end) {
+        auto pixels = backend.view(part, (first - begin) * rowBytes, (end - first) * rowBytes);
+        predictionImages.push_back({first - used - skip, end - first, pixels});
+      }
     }
     size_t stateIndex = 0, historyIndex = 0;
     for (const auto &layer : weights.layers) {
@@ -518,11 +527,10 @@ struct NemoChonk::Impl final {
     }
     // Position t of the predictor consumes target[t] and token[t+1].
     // Rebuild its speculative keys with the actual target readouts.
-    const uint32_t skip = used ? 0 : 1;
     if (predict && rows > skip) {
       const uint32_t count = rows - skip;
       text.predict(graph, weights.predictor, history.back(), backend.view(ids, skip * 4, count * 4), weights.embedding,
-                   backend.view(readout, skip * rowBytes, count * rowBytes), used + skip - 1, count, true);
+                   backend.view(readout, skip * rowBytes, count * rowBytes), used + skip - 1, count, true, predictionImages);
     }
     auto ticket = backend.submitCommandAsync(graph.dispatches(), std::move(completion));
     used += rows;

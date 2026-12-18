@@ -140,8 +140,11 @@ unconstrained text generation (both greedy and sampled) the built-in
 predictor proposes up to three tokens using a draft-only Q4 shadow copy of
 the LM head; target verification runs exact BF16 and retains the recurrent
 state of the accepted prefix (with lossless rejection sampling when
-`temperature > 0`). Grammar constraints, penalties and image prompts use
-target-only decoding.
+`temperature > 0`). On image prompts the predictor uses the same projected
+Pixtral embeddings as the target during prefill, retaining the text embeddings
+for row separators. The normal text verification path runs after prefill.
+Grammar constraints and one-token limits disable proposals. Sampled requests
+with penalties or a thinking budget also use target-only decoding.
 
 The server uses Tekken v15 for chat and tool history. Direct answers and
 greedy decoding are the defaults. Set `reasoning_effort` to `low`, `high`
