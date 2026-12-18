@@ -4399,6 +4399,20 @@ bool Cache::pollTransfers() {
   // then counts no failed write.
   if (diskMeasure_ && diskBudget_->fullReported())
     keepDiskLimit();
+  // Limit retained prefixes, never a live context. In a fixed KV extent
+  // each evicted page becomes available to another prefix. State buffers
+  // can be returned to the host immediately. Bound work per idle tick.
+  if (idleLimit_ && requests_.empty()) {
+    const Walk walk{.scope = {}, .restored = &wanted_, .statesAreUnits = true};
+    for (unsigned i = 0; i < 256; ++i) {
+      const uint64_t pages = pool_.reusablePages() - pool_.freePageCount();
+      const auto idle = bufferOwner_->idleBufferBytes(0, false, false);
+      if (pages * pool_.bytesPerPage() + states_.snapshot().bytes + idle <= idleLimit_) break;
+      if (idle) static_cast<void>(bufferOwner_->releaseIdleBuffer(false));
+      else if (!evictOne(walk).madeProgress) break;
+      progressed = true;
+    }
+  }
   return progressed;
 }
 

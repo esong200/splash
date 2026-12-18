@@ -944,6 +944,10 @@ public:
   // Sparse history's spacing in tokens: --cache-history-spacing
   // (RuntimeResourcesConfig), and tests whose chains of a few dozen pages
   // reach it (cache-property runs it at 4 to 8 pages).
+  void idlePrefixLimit(uint64_t bytes, model::Model &owner) noexcept {
+    idleLimit_ = bytes;
+    bufferOwner_ = &owner;
+  }
   void sparseHistory(uint32_t tokens) noexcept { sparseHistoryTokens_ = tokens; }
   [[nodiscard]] uint32_t sparseHistoryTokens() const noexcept { return sparseHistoryTokens_; }
 
@@ -2259,6 +2263,8 @@ private:
   // are polled (writeWindowsAhead), each kept while they are queued or in
   // flight, until they land or the tier cannot take one.
   std::unordered_set<uint64_t> windowsAhead_;
+  uint64_t idleLimit_ = 0;
+  model::Model *bufferOwner_ = nullptr;
   uint32_t sparseHistoryTokens_ = kSparseHistoryTokens;
   CacheAdoption adoption_;
   std::shared_ptr<model::DiskBudget> diskBudget_;

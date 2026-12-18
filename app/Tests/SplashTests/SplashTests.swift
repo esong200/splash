@@ -592,6 +592,59 @@ struct ServeSettingsTests {
             == ["Start Without Projector", "Start Without Draft", "Start Without Projector and Draft", "Remove from List"])
     }
 
+    @Test func nanoCacheIsIndependentAcrossRestartsAndResets() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "nano-options-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let defaults = UserDefaults.kept(in: directory)
+        let nano = ModelFamily(unusable: ["--cached-states"], isNano: true)
+        let qwen = ModelFamily()
+        let original = ["--sparse-kv-memory": "1500M", "--max-cache-disk": "64G", "--cache-dir": "/tmp/qwen",
+                        "--max-cache-disk-writes": "200G", "--persistent-cache": "true", "--cached-states": "exact"]
+        defaults.set(original, forKey: Preference.launchOptions)
+        var settings = ServeSettings.current(defaults)
+        let base = ServeSettings().serveArguments(model: "a/b")
+        func arguments(_ options: ServeSettings) -> [String] {
+            options.usable(by: nano).serveArguments(model: "a/b")
+        }
+        let standard = base + ["--sparse-kv-memory", "8G", "--max-cache-disk", "32G", "--persistent-cache"]
+        #expect(arguments(settings) == standard)
+        #expect(settings.defaults(for: nano) == settings)
+        let group = try #require(LaunchOptions.groups(for: nano, settings: settings).first { $0.id == .cache })
+        #expect(group.count == 0)
+        let ram = try #require(group.options.first { $0.flag == "--sparse-kv-memory" })
+        #expect(ram.standard(for: nano) == "8 GB")
+        #expect(!LaunchOptions.options(.memory, for: nano).contains { $0.flag == "--sparse-kv-memory" })
+        guard case .choice(_, _, let custom?) = ram.kind else { throw CancellationError() }
+        #expect(custom.parse("2.5 g") == "2.5G")
+        #expect(custom.parse("0") == nil)
+
+        settings["--sparse-kv-memory", nano: true] = "2.5G"
+        settings["--max-cache-disk", nano: true] = "12G"
+        settings["--cache-dir", nano: true] = "/tmp/Nano Cache"
+        #expect(arguments(settings) == base + ["--sparse-kv-memory", "2.5G", "--max-cache-disk", "12G",
+                                               "--persistent-cache", "--cache-dir", "/tmp/Nano Cache"])
+        #expect(LaunchOptions.groups(for: nano, settings: settings).first { $0.id == .cache }?.count == 3)
+        #expect(arguments(settings.defaults(for: qwen)) == arguments(settings))
+        settings["--persistent-cache", nano: true] = nil
+        settings.save(defaults)
+        let saved = ServeSettings.current(defaults)
+        #expect(saved == settings)
+        #expect(arguments(saved) == base + ["--sparse-kv-memory", "2.5G", "--max-cache-disk", "12G"])
+        #expect(saved.usable(by: qwen).values == original)
+        #expect(saved.defaults(for: nano).usable(by: qwen).values == original)
+        #expect(arguments(saved.defaults(for: nano)) == standard)
+
+        settings["--persistent-cache", nano: true] = "true"
+        settings["--max-cache-disk", nano: true] = "0"
+        #expect(arguments(settings) == base + ["--sparse-kv-memory", "2.5G", "--max-cache-disk", "0"])
+        #expect(ram.applies(settings.usable(by: nano)))
+        settings["--max-cache-disk", nano: true] = nil
+        #expect(arguments(settings).contains("/tmp/Nano Cache"))
+        #expect(arguments(settings).contains("32G"))
+        #expect(!settings.usable(by: qwen).differs(from: saved, model: "a/b", family: qwen))
+        #expect(settings.usable(by: nano).differs(from: saved, model: "a/b", family: nano))
+    }
+
     @Test func keepsTheOptionsAndReadsBadOnesAsDefaults() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-options-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -2169,6 +2222,56 @@ struct ModelFamilyTests {
         try await waitFor(state.server.phase == .ready, "Qwen4 start")
         #expect(FileManager.default.fileExists(atPath: download.path))
         #expect(state.server.settings["--loop-adapter"] == adapter)
+    }
+
+    @Test func nanoCacheProfileFollowsLocalAndInstalledModels() async throws {
+        let fake = try FakeRuntime("splash-nano-cache", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        try #"print('{"NemoChonk-Nano-95B-A7B":{"unusable":["--cached-states"]},"Qwen":{"unusable":[]}}')"#
+            .write(to: fake.root.appending(path: "install/families.py"), atomically: true, encoding: .utf8)
+        try fake.install("a/Nano", family: ModelFamily.nanoName)
+        try fake.install("b/Qwen", family: "Qwen")
+        let model = fake.root.appending(path: "Nano")
+        try FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
+        try #"{"hybrid_layer_pattern":"M","mtp":{},"vision_encoder":{}}"#
+            .write(to: model.appending(path: "params.json"), atomically: true, encoding: .utf8)
+        for file in ["tekken.json", "consolidated.safetensors"] { try Data().write(to: model.appending(path: file)) }
+        for step in ["loaded", "warm"] { try Data().write(to: fake.root.appending(path: step)) }
+        let state = fake.state()
+        defer { state.quit() }
+        await state.launch()
+        state.addLocal(model)
+        await state.listed()
+        state.options["--port"] = String(fake.port)
+        state.options["--max-cache-disk"] = "16G"
+        state.options["--max-cache-disk", nano: true] = "48G"
+        #expect(state.family(of: model.path).isNano)
+        state.options["--cache-dir", nano: true] = "/tmp/Nano Cache"
+        #expect(state.settings(for: "a/Nano")["--max-cache-disk"] == "48G")
+        #expect(state.settings(for: "b/Qwen")["--max-cache-disk"] == "16G")
+        state.start(model.path)
+        try await waitFor(state.server.phase == .ready, "first local Nano start")
+        #expect(state.server.settings["--max-cache-disk"] == "48G")
+        #expect(!state.optionsChanged)
+        state.start("b/Qwen")
+        try await waitFor(state.server.phase == .ready && state.server.model == "b/Qwen", "switch back to Qwen")
+        #expect(state.server.settings["--max-cache-disk"] == "16G")
+        #expect(state.server.settings["--sparse-kv-memory"] == nil)
+        #expect(state.server.settings["--persistent-cache"] == nil)
+        #expect(state.server.settings["--cache-dir"] == nil)
+        #expect(!state.optionsChanged)
+        state.start("a/Nano")
+        try await waitFor(state.server.phase == .ready && state.server.model == "a/Nano", "return to installed Nano")
+        let folder = try #require(LaunchOption.nanoCache.first { $0.flag == "--cache-dir" })
+        #expect(state.server.settings["--cache-dir"] == "/tmp/Nano Cache")
+        #expect(folder.applies(state.server.settings))
+        state.options["--persistent-cache", nano: true] = nil
+        #expect(!folder.applies(state.settings(for: "a/Nano")))
+        #expect(state.optionsChanged)
+        state.options["--persistent-cache", nano: true] = "true"
+        #expect(!state.optionsChanged)
+        state.stop()
+        try await waitFor(state.server.phase == .stopped, "stop")
     }
 
     @Test func localPreparationIsOnlyForModelDependentOptions() {

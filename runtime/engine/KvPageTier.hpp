@@ -20,38 +20,32 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace splash::engine {
 
-// Moves KV blocks between their pages' extents and slot files, each part of
-// a block (kv::Component) in a file of its own, laid out in its slot as
-// kv::SlotFormat says, so the tier holds no memory of its own beyond what
-// reads land in. Each file's IO worker writes a part straight from its
-// extent (SlotFormat::transferSpans). The tier bounds the writes in flight,
-// counted by block: a block's write of its parts is one write, whatever
-// parts it writes, its parts' IO on their files' workers at once. Reclaim
-// may use all of them, copies ahead of need a quarter and write-through
-// half, so that one kind never starves another and reclaim always keeps a
-// quarter. A part's slot holds its K/V and, for the base, its index
-// (kv::SlotFormat::payloadBytes), and takes that much of the quota
-// (model::SlotFile::quotaBytesFor). Reads go to the SSD readers beside the
-// workers (model::readKvCopy): a restore is a task of a background batch
-// that reads what its parts hold, of the base what its page's form holds,
-// the index alone or all of it, into memory of its own and scatters it into
-// the pages. The restores asked for since the last submitRestores() go out
-// together, the index restores as one batch on every reader and the whole
-// restores as another on at most kWholeRestoreReaders, whose reads are a
-// part's slot each. A base part's slot is read the same way by whoever holds
-// it (copy()).
+// A store with different tensor planes can provide its own lossless slot codec.
+template <class Pages, class = void> struct TierFormat { using type = kv::SlotFormat; };
+template <class Pages> struct TierFormat<Pages, std::void_t<typename Pages::SlotFormat>> {
+  using type = typename Pages::SlotFormat;
+};
+
+// Each component of a KV block occupies one slot in its file. Its worker
+// gathers the page spans directly from the extent. All components together
+// count as one write, even when their workers run concurrently. Reclaim can
+// use every write slot, copies ahead of need a quarter, write-through half.
+// A component takes quotaBytesFor(payloadBytes) of the disk quota.
 //
-// The tier reaches its pages as SlotFormat's page functions do, with their
-// layout() and each page's form(page): Pages is kv::PageStorage for the
-// pool's extents (KvPageTier), and host memory where tests run the tier
-// under the sanitizers.
+// Restores use the SSD readers alongside the workers. submitRestores batches
+// index reads across all readers and whole slots across at most
+// kWholeRestoreReaders. Each task reads its own copy and scatters into the
+// pages the cache kept for it. The same slots serve spilled reads (copy()).
+// Pages supplies layout() and form(page), and the spans its format needs.
 template <class Pages> class BasicKvPageTier final : public KvTier {
 public:
+  using SlotFormat = typename TierFormat<Pages>::type;
   // A part's slot, which is also the copy reads of spilled K/V reach
   // (model::KvCopy).
   struct PartSlot final : model::KvCopy {
@@ -91,7 +85,7 @@ public:
 
   // `files` holds a file for each of the layout's components
   // (kv::Layout::components), base first.
-  BasicKvPageTier(Pages &pages, kv::SlotFormat format, std::vector<std::shared_ptr<model::SlotFile>> files,
+  BasicKvPageTier(Pages &pages, SlotFormat format, std::vector<std::shared_ptr<model::SlotFile>> files,
                   std::shared_ptr<model::SsdReaders> readers, uint32_t writes = kWrites);
   // How the tier lays a block out in its slots, as a persistent cache's
   // namespace names it (persistentCacheNamespace's kv line): empty for a
@@ -183,7 +177,7 @@ private:
   [[nodiscard]] uint32_t share(WriteClass write) const noexcept;
 
   Pages &pages_;
-  const kv::SlotFormat format_;
+  const SlotFormat format_;
   std::vector<std::shared_ptr<model::SlotFile>> files_;
   std::shared_ptr<model::SsdReaders> readers_;
   uint32_t writeLimit_;
@@ -201,7 +195,7 @@ using KvPageTier = BasicKvPageTier<kv::PageStorage>;
 extern template class BasicKvPageTier<kv::PageStorage>;
 
 template <class Pages>
-BasicKvPageTier<Pages>::BasicKvPageTier(Pages &pages, kv::SlotFormat format,
+BasicKvPageTier<Pages>::BasicKvPageTier(Pages &pages, SlotFormat format,
                                         std::vector<std::shared_ptr<model::SlotFile>> files,
                                         std::shared_ptr<model::SsdReaders> readers, uint32_t writes)
     : pages_(pages), format_(std::move(format)), files_(std::move(files)), readers_(std::move(readers)),
@@ -439,34 +433,29 @@ template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
 }
 
 template <class Pages> void BasicKvPageTier<Pages>::read(const Restore &restore) const {
-  // The extents of the pages a restore fills stay while it is in flight,
-  // and their memory is found beside the engine thread's changes to other
-  // extents. A window part's read also finds the spans of its block's base
-  // page, which it leaves, and that page's extent may go meanwhile: the
-  // pages find them under the lock their extents' changes take
-  // (kv::PageStorage::blockSpans), and the read fails if it went.
-  // An index, a few KiB that a restored spilled chain reads by the
-  // thousand, goes through the reader's own buffer; a whole part brings its
-  // own, so that no reader keeps a slot's worth of memory.
-  const bool index = restore.form == kv::PageForm::Index;
+  // The cache pins the extents being filled. A window part's base may
+  // disappear independently so PageStorage::blockSpans resolves it under
+  // lock. Index reads use reader-local scratch, whole reads a slot buffer.
   model::KvReadBuffer buffer;
   for (const kv::Component part : kv::kAllComponents) {
     const std::shared_ptr<const PartSlot> &copy = restore.parts[static_cast<size_t>(part)];
     if (!copy)
       continue;
+    if constexpr (requires { format_.indexRange(); }) {
+      if (restore.form == kv::PageForm::Index) {
+        const auto bytes = model::readKvCopy(*copy, format_.indexRange());
+        if (!bytes) throw std::runtime_error("a KV tier index could not be read");
+        format_.scatterIndex(*bytes, pages_.indexSpans(restore.pages.front()));
+        continue;
+      }
+    }
     const uint64_t payload = format_.payloadBytes(part);
-    // A copy an earlier process wrote reads the whole segments its range
-    // touches (model::SlotFile::readAt): a slot's worth holds them.
-    if (!index && copy->file->persistent())
+    // Persistent reads verify whole segments including the slot padding.
+    if (copy->file->persistent())
       static_cast<void>(buffer.hold(model::SlotFile::slotBytesFor(payload)));
-    const std::optional<std::span<const std::byte>> bytes =
-        index ? model::readKvCopy(*copy, format_.indexRange()) : model::readKvCopy(*copy, {0, payload}, buffer);
-    if (!bytes)
-      throw std::runtime_error("a KV tier slot could not be read");
-    if (index)
-      format_.scatterIndex(*bytes, pages_.indexSpans(restore.pages.front()));
-    else
-      format_.scatterPage(*bytes, pages_, restore.pages, part);
+    const auto bytes = model::readKvCopy(*copy, {0, payload}, buffer);
+    if (!bytes) throw std::runtime_error("a KV tier slot could not be read");
+    format_.scatterPage(*bytes, pages_, restore.pages, part);
   }
 }
 

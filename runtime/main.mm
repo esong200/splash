@@ -231,6 +231,9 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   if (const std::filesystem::path caches = splashCaches();
       config.resources.cacheRoot.empty() && !caches.empty())
     config.resources.cacheRoot = caches / "prefix-cache";
+  // Keep disk quotas and removal of stale caches independent of other models.
+  if (arguments.residentTarget && !config.resources.cacheRoot.empty())
+    config.resources.cacheRoot /= "nemo";
   config.resources.kvFormat = arguments.kvFormat;
   config.resources.stateFormat = arguments.stateFormat;
   config.resources.exactCachedStates = arguments.exactCachedStates;
@@ -264,9 +267,8 @@ constexpr auto kFlushBudget = supervision::kFlush;
 // newest restore points reach the disk, then the cache closes. An engine
 // that fails meanwhile writes nothing more, and its cache counts as ending
 // uncleanly.
-void closePersistentCache(engine::FdTransport &transport,
-                          engine::ServingRuntime &runtime) {
-  engine::NativeRuntime &loop = runtime.nativeLoop();
+template<class Close>
+void closePersistentCache(engine::FdTransport &transport, engine::NativeRuntime &loop, Close close) {
   const bool flushed = transport.runFlush(loop, kFlushBudget);
   if (!loop.engineHealthy()) {
     writeStderrLine("error: the engine failed while it saved its newest restore points (" +
@@ -275,7 +277,7 @@ void closePersistentCache(engine::FdTransport &transport,
   }
   if (!flushed)
     logLine("Persistent cache: stopping before every newest restore point reached the disk.");
-  if (!runtime.resources().closePersistentCache())
+  if (!close())
     writeStderrLine("error: the persistent cache did not reach the disk; the next start takes it "
                     "back on probation.");
 }
@@ -342,9 +344,14 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
                        metal::allocationFailureName(result.failure));
   }
-  governor.ledger().close(claim);
   KvPool pool(*target, target->pageCount());
-  Cache cache(pool, nullptr, {});
+  std::optional<ResidentCache> store;
+  {
+    MemoryGovernor::Scope start(governor, claim);
+    store.emplace(resources, *target, pool);
+  }
+  governor.ledger().close(claim);
+  auto &cache = *store->cache;
   // Also retain a rolling recovery point during long or cancelled prefills.
   core.prefillCheckpointTokens = 32768;
   core.vocabularySize = ResidentModel::vocabulary;
@@ -370,12 +377,18 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                               .thermalState = queryThermalState(),
                               .loopMaxTickMilliseconds = transport.maxTickMilliseconds()});
   });
+  store->session.beginServing();
   backend.beginServing();
   transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });
   loop.announceReady({.maxConcurrentRequests = 1, .maxContextTokens = context, .vision = core.maxImagePatches != 0,
                       .vocabularySize = core.vocabularySize, .stopTokens = {2}, .maskRows = 1});
   const auto exit = transport.run(loop);
-  if (!loop.engineHealthy()) writeStderrLine("error: " + loop.engineFailure());
+  if (!loop.engineHealthy()) {
+    store->session.engineFailed();
+    writeStderrLine("error: " + loop.engineFailure());
+  } else if (cache.persistent()) {
+    closePersistentCache(transport, loop, [&] { return store->session.close(cache); });
+  }
   if (!backend.healthy()) _exit(static_cast<int>(exit));
   backend.stop();
   return static_cast<int>(exit);
@@ -482,7 +495,7 @@ int serveNative(int argc, char **argv) {
   // Not only after CleanEof: a protocol or I/O failure leaves the engine
   // healthy, and its newest restore points still reach the disk.
   if (runtime->resources().cache().persistent() && runtime->nativeLoop().engineHealthy())
-    closePersistentCache(transport, *runtime);
+    closePersistentCache(transport, runtime->nativeLoop(), [&] { return runtime->resources().closePersistentCache(); });
   return static_cast<int>(exit);
 }
 

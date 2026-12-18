@@ -2,28 +2,134 @@
 
 #include "AwakeClock.hpp"
 #include "metal/abi/LatentExperts.h"
+#include "model/SlotFile.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <numeric>
 #include <random>
 
 namespace splash::model {
+
+// One restore for the single lane and one write for StateCache can overlap.
+// A demotion must give up its source immediately, so the worker reads the
+// staging copy. A background save can read the original pinned checkpoint.
+struct NanoStateStorage final {
+  std::shared_ptr<SlotFile> file;
+  metal::MetalBuffer landing, staging;
+};
+
 namespace {
 
 constexpr uint32_t kRows = 4096;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35, kText = 1000;
+
+class DiskCheckpoint final : public CompositeState {
+public:
+  DiskCheckpoint(std::shared_ptr<NanoStateStorage> storage, std::shared_ptr<SlotFile::Slot> slot)
+      : storage(std::move(storage)), slot(std::move(slot)) {}
+
+  // The size of the RAM copy this promotes to. DiskBudget charges the
+  // slot's on-volume size independently.
+  uint64_t bytes() const noexcept override { return storage->landing.allocatedBytes(); }
+  uint64_t residentBytes() const noexcept override { return 0; }
+  void label(std::vector<std::byte> label) const override { storage->file->label(slot, std::move(label)); }
+
+  const std::shared_ptr<NanoStateStorage> storage;
+  const std::shared_ptr<SlotFile::Slot> slot;
+};
+
+class CheckpointWrite final : public StateOffload {
+public:
+  explicit CheckpointWrite(std::shared_ptr<const CompositeState> state) : state_(std::move(state)) {}
+  ~CheckpointWrite() override {
+    if (operation) operation->drain();
+  }
+  bool ready() const noexcept override { return operation->ready(); }
+  bool finish() override { return operation->wait(); }
+  const std::shared_ptr<const CompositeState> &state() const noexcept override { return state_; }
+
+  std::shared_ptr<SlotFile::Operation> operation;
+
+private:
+  std::shared_ptr<const CompositeState> state_;
+};
+
+// Only stage a copy once the shared disk quota admits its slot. A refusal
+// can be retried after the engine has evicted a less recent disk copy.
+std::unique_ptr<StateOffload> writeCheckpoint(const std::shared_ptr<NanoStateStorage> &storage,
+                                               std::function<void()> completion, auto source) {
+  if (!storage || !storage->file->takesWrite()) return {};
+  auto slot = storage->file->acquire(storage->staging.sizeBytes());
+  if (!slot) return {};
+  auto transfer = std::make_unique<CheckpointWrite>(std::make_shared<DiskCheckpoint>(storage, slot));
+  const auto &buffer = source();
+  const std::span<const std::byte> bytes{static_cast<const std::byte *>(buffer.contents()), buffer.sizeBytes()};
+  transfer->operation = storage->file->write(std::move(slot), {bytes}, std::move(completion));
+  if (!transfer->operation) return {};
+  return transfer;
+}
+
+class CheckpointRead final : public StateRestore {
+public:
+  CheckpointRead(ResidentDecoder &decoder, uint64_t id, uint32_t tokens, const DiskCheckpoint &disk,
+                 std::function<void()> completion)
+      : decoder_(decoder), id_(id), tokens_(tokens), landing_(disk.storage->landing) {
+    const std::span<std::byte> bytes{static_cast<std::byte *>(landing_.contents()), landing_.sizeBytes()};
+    operation_ = disk.storage->file->read(disk.slot, {bytes}, std::move(completion));
+  }
+  ~CheckpointRead() override { operation_->drain(); }
+  bool ready() const noexcept override { return operation_->ready(); }
+  void cancel() noexcept override { operation_->cancel(); }
+  bool finish() override {
+    // SlotFile checks adopted payloads against their CRC before we validate
+    // the position and predictor header. False discards a bad restore point
+    // and lets the engine try an earlier one or prefill from scratch.
+    if (!operation_->wait()) return false;
+    try {
+      decoder_.nemo().restoreState({static_cast<const uint8_t *>(landing_.contents()), landing_.sizeBytes()}, tokens_);
+    } catch (const std::invalid_argument &) {
+      return false;
+    }
+    committed_ = true;
+    return true;
+  }
+  std::shared_ptr<const CompositeState> snapshot() override {
+    return committed_ ? decoder_.snapshot(id_) : nullptr;
+  }
+
+private:
+  ResidentDecoder &decoder_;
+  uint64_t id_;
+  uint32_t tokens_;
+  metal::MetalBuffer landing_;
+  std::shared_ptr<SlotFile::Operation> operation_;
+  bool committed_ = false;
+};
 
 // Owned first by the command's reservation and then by the prefix cache.
 // A cancelled command or evicted state returns the same allocation for
 // reuse. Only the engine's governor releases pooled buffers.
 class Checkpoint final : public StateReservation, public CompositeState {
 public:
-  Checkpoint(std::shared_ptr<std::vector<metal::MetalBuffer>> pool, metal::MetalBuffer buffer)
-      : pool_(std::move(pool)), buffer_(std::move(buffer)) {}
+  Checkpoint(std::shared_ptr<std::vector<metal::MetalBuffer>> pool, metal::MetalBuffer buffer,
+             std::shared_ptr<NanoStateStorage> storage)
+      : pool_(std::move(pool)), buffer_(std::move(buffer)), storage_(std::move(storage)) {}
   ~Checkpoint() override { pool_->push_back(std::move(buffer_)); }
 
   uint64_t bytes() const noexcept override { return buffer_.allocatedBytes(); }
+  bool writable() const noexcept override { return storage_ != nullptr; }
+  bool canOffload() const noexcept override { return storage_ && storage_->file->takesWrite(); }
+  std::unique_ptr<StateOffload> persist(std::function<void()> completion) const override {
+    return writeCheckpoint(storage_, std::move(completion), [&]() -> const auto & { return buffer_; });
+  }
+  std::unique_ptr<StateOffload> offload(std::function<void()> completion) const override {
+    return writeCheckpoint(storage_, std::move(completion), [&]() -> const auto & {
+      std::memcpy(storage_->staging.contents(), buffer_.contents(), buffer_.sizeBytes());
+      return storage_->staging;
+    });
+  }
   void save(const NemoChonk &model) {
     model.saveState({static_cast<uint8_t *>(buffer_.contents()), buffer_.sizeBytes()});
   }
@@ -34,6 +140,7 @@ public:
 private:
   std::shared_ptr<std::vector<metal::MetalBuffer>> pool_;
   metal::MetalBuffer buffer_;
+  std::shared_ptr<NanoStateStorage> storage_;
 };
 
 class Step final : public ModelBatchTicket {
@@ -313,6 +420,25 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
 
 ResidentDecoder::~ResidentDecoder() = default;
 
+void ResidentDecoder::setStateFile(std::shared_ptr<SlotFile> file) {
+  if (storage_ || !file || file->slotBytes() != SlotFile::slotBytesFor(stateBytes()))
+    throw std::invalid_argument("invalid Nano state file");
+  auto storage = std::make_shared<NanoStateStorage>();
+  storage->file = std::move(file);
+  const auto result = admit_(2 * stateBytes(), [&] {
+    storage->landing = backend_.allocateBuffer(stateBytes(), metal::BufferStorage::Shared, "Nano state read");
+    storage->staging = backend_.allocateBuffer(stateBytes(), metal::BufferStorage::Shared, "Nano state write");
+  });
+  if (!result) throw metal::MetalAllocationError("cannot allocate Nano state transfer buffers", result.failure);
+  storage_ = std::move(storage);
+}
+
+std::shared_ptr<const CompositeState> ResidentDecoder::adoptState(const SlotRecord &record, uint32_t tokens) {
+  if (!storage_ || !tokens || tokens > maximumContext || tokens % kv::kPageTokens || record.payloadBytes != stateBytes())
+    throw std::invalid_argument("incompatible Nano state record");
+  return std::make_shared<DiskCheckpoint>(storage_, storage_->file->adopt(record));
+}
+
 uint64_t ResidentDecoder::bytesPerPage(kv::PageForm form) const noexcept {
   return form == kv::PageForm::Full ? NemoChonk::pageBytes() : 0;
 }
@@ -385,11 +511,16 @@ uint32_t ResidentDecoder::imageEmbeddingEnd(const ImageSpan &image) const noexce
 
 std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t id, uint32_t tokens,
                                                             std::shared_ptr<const CompositeState> state,
-                                                            bool, std::function<void()>) {
+                                                            bool, std::function<void()> completion) {
   if (active_ != id || !state || tokens >= sequences_.at(id)->prefill)
     throw std::logic_error("invalid resident prefix restore");
-  std::static_pointer_cast<const Checkpoint>(state)->restore(model_, tokens);
-  return {}; // Shared memory. The lane is ready immediately.
+  if (const auto *ram = dynamic_cast<const Checkpoint *>(state.get())) {
+    ram->restore(model_, tokens);
+    return {};
+  }
+  const auto *disk = dynamic_cast<const DiskCheckpoint *>(state.get());
+  if (!disk || disk->storage != storage_) throw std::invalid_argument("incompatible Nano prefix state");
+  return std::make_unique<CheckpointRead>(*this, id, tokens, *disk, std::move(completion));
 }
 
 std::shared_ptr<StateReservation> ResidentDecoder::reserveState(uint64_t id, uint32_t tokens,
@@ -411,14 +542,25 @@ std::shared_ptr<StateReservation> ResidentDecoder::reserveState(uint64_t id, uin
     buffer = std::move(idle_->back());
     idle_->pop_back();
   }
-  return std::make_shared<Checkpoint>(idle_, std::move(buffer));
+  return std::make_shared<Checkpoint>(idle_, std::move(buffer), storage_);
 }
 
 std::shared_ptr<const CompositeState> ResidentDecoder::snapshot(uint64_t id) {
   metal::AllocationFailure refusal = metal::AllocationFailure::None;
-  auto state = std::static_pointer_cast<Checkpoint>(reserveState(id, model_.length(), refusal));
+  auto state = std::dynamic_pointer_cast<Checkpoint>(reserveState(id, model_.length(), refusal));
   if (state) state->save(model_);
   return state;
+}
+
+bool ResidentDecoder::canSnapshotToDisk() const noexcept { return storage_ && storage_->file->takesWrite(); }
+
+std::unique_ptr<StateOffload> ResidentDecoder::snapshotToDisk(uint64_t id, std::function<void()> completion) {
+  if (active_ != id || !model_.length() || model_.length() % kv::kPageTokens)
+    throw std::logic_error("invalid Nano state publication");
+  return writeCheckpoint(storage_, std::move(completion), [&]() -> const auto & {
+    model_.saveState({static_cast<uint8_t *>(storage_->staging.contents()), stateBytes()});
+    return storage_->staging;
+  });
 }
 
 uint64_t ResidentDecoder::idleBufferBytes(uint32_t evictedStates, bool, bool) const noexcept {
@@ -456,7 +598,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       if (last || item.stateCaptures.size() != 1 ||
           item.stateCaptures.front().tokens != model_.length() + item.tokenCount)
         throw std::logic_error("resident checkpoint must end its prefill command");
-      auto state = std::static_pointer_cast<Checkpoint>(item.stateCaptures.front().reservation);
+      auto state = std::dynamic_pointer_cast<Checkpoint>(item.stateCaptures.front().reservation);
+      if (!state) throw std::logic_error("invalid Nano state reservation");
       step->finish = [this, state = std::move(state)](ModelStepResult &r) {
         state->save(model_); // Step::wait has completed all GPU writes.
         r.capturedStates.push_back(state);

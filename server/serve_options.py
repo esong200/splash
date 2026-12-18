@@ -739,7 +739,8 @@ SERVE_OPTIONS = (
             metavar="SIZE",
             help="RAM cache of the KV blocks a block-sparse model (Qwen3.8-"
             "Flash-Next, Qwen4-35B-A3B) reads of requests whose KV is on the SSD, e.g. "
-            "1200M; never below its floor (default: auto, its floor)",
+            "1200M; never below its floor (default: auto, its floor). For Nano, "
+            "this limits idle prefix KV and recurrent checkpoints (default: 8G).",
         ),
         engine=EngineArgument("--sparse-kv-memory"),
         needs="sparse_kv",
@@ -1281,21 +1282,15 @@ def check_serve_arguments(parser, args):
 
 
 # The single-lane resident target loads the published weights and keeps
-# all KV in memory. None means the option has no effect on this layout.
+# active KV in memory. Saved prefixes may move to SSD at exact precision.
 RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--max-concurrent-requests": 1,
-    "--max-cache-disk": 0,
     "--expert-memory": "off",
     "--kv-format": "bf16",
     "--activations": "bf16",
     "--verify-rows": "all",
     "--loop-adapter": None,
     "--chat-template-file": None,
-    "--persistent-cache": None,
-    "--cache-dir": None,
-    "--max-cache-disk-writes": None,
-    "--cache-history-spacing": None,
-    "--sparse-kv-memory": None,
     "--ple-memory": None,
     "--ple-file-cache": None,
     "--state-format": None,

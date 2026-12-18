@@ -146,18 +146,48 @@ The Metal engine keeps the weights and KV in unified memory. At full
 context the startup reservation is about 67 GiB, plus the memory macOS and
 other applications need. A smaller `--max-context` reduces the KV store.
 `--language-only` skips the vision encoder. One request runs at a time.
-Additional requests queue. There is no SSD spill, external draft or LoRA
-adapter for this target.
+Additional requests queue. Nano uses its built-in predictor and does
+not accept an external draft or LoRA adapter.
 
-Nano automatically reuses matching prompt prefixes in memory. A checkpoint
+### Nano prompt cache
+
+In **Launch Options → Advanced → Prompt Cache**, Nano starts with an
+**8 GB RAM budget**, a **32 GB SSD budget** and **Keep after stopping**
+enabled. These choices, the folder, daily write budget and checkpoint
+interval are saved separately from Qwen's. Changes apply at the next
+server start. Choose **Off** under **SSD budget** for RAM only, or turn
+off **Keep after stopping** for a temporary SSD cache. Neither change
+deletes old persistent files.
+
+The RAM budget targets idle prompt pages and saved states. It excludes
+weights, active requests, fixed KV storage and transfer buffers. Eviction
+frees KV slots for reuse within the engine. The process can still use
+more than the RAM budget. Splash copies eligible checkpoints in the
+background and reclaims older prefixes as space runs low. Copies preserve
+the exact runtime representation. The weights and active context stay in
+unified memory. Choose a private **Folder** because cache files can
+contain sensitive prompt data. Nano keeps separate checkpoint directories
+under `nemo/` there.
+
+A plain Nano CLI launch uses RAM only. To match the app defaults, add
+`--sparse-kv-memory 8G --max-cache-disk 32G --persistent-cache` to the
+command above. Optionally add `--cache-dir "$HOME/Library/Caches/Splash/prefix-cache"`.
+See [SSD cache](server.md#ssd-cache) for write limits and scheduling.
+
+Nano automatically reuses matching prompt prefixes. A checkpoint
 pairs the cached KV pages with the recurrent state and predictor readout
 (about 27 MiB extra per checkpoint). The engine saves the last full page
 before the generation prompt and a rolling checkpoint during long prefills.
 A follow-up processes the suffix from the latest matching checkpoint. Images
 fully covered by that checkpoint skip vision encoding. Changing an image or
-an earlier message limits reuse to the common prefix. Memory pressure, idle
-release and server restarts can clear the cache. Look for `cached` in the
-request log or `usage.prompt_tokens_details.cached_tokens` in the response.
+an earlier message limits reuse to the common prefix. Reuse after a restart
+requires a saved checkpoint and all its pages. Space or write limits can
+prevent a save. Check `usage.prompt_tokens_details.cached_tokens` and
+`usage.prompt_tokens_details.state_source` (`memory` or `disk`) in the API
+response. To test a restart on an isolated server with persistence enabled,
+run `.venv/bin/python dev/tools/nano_prefix.py --port 18133 --seed-disk build/seed.json`,
+stop the server cleanly, start it again with the same settings and repeat
+the test with `--check-disk` in place of `--seed-disk`.
 
 The target alternates gated delta products and sparse multi-query attention.
 After the first 2,048 positions each query selects up to 2,048 keys from

@@ -3,6 +3,7 @@
 #include "model/Model.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightImages.hpp"
+#include "model/WeightStore.hpp"
 #include "ops/HybridText.hpp"
 #include "ops/Pixtral.hpp"
 #include "ops/SparseSelect.hpp"
@@ -14,6 +15,8 @@
 #include <cmath>
 #include <cstring>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <variant>
@@ -66,7 +69,7 @@ struct Weights final {
   ops::PredictionWeights predictor;
 };
 
-void checkParameters(const std::filesystem::path &directory, bool vision) {
+std::string checkParameters(const std::filesystem::path &directory, bool vision) {
   @autoreleasepool {
     NSData *data = [NSData dataWithContentsOfFile:@((directory / "params.json").c_str())];
     id root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
@@ -114,6 +117,7 @@ void checkParameters(const std::filesystem::path &directory, bool vision) {
         ![moe[@"expert_latent_dim"] isEqual:@(LATENT_WIDTH)] || ![moe[@"expert_hidden_dim"] isEqual:@(LATENT_HIDDEN)] ||
         ![moe[@"routed_scale"] isEqual:@3.16] || ![moe[@"shortcut_moe_pos1"] isEqual:@YES])
       throw WeightStoreError("unsupported Nano checkpoint geometry");
+    return weightDigest({static_cast<const uint8_t *>(data.bytes), data.length});
   }
 }
 
@@ -374,6 +378,7 @@ void NemoChonk::inspect(const std::filesystem::path &directory, bool vision) {
 struct NemoChonk::Impl final {
   MetalBackend &backend;
   SafetensorsCheckpoint source;
+  std::string paramsDigest;
   WeightImages storage;
   uint32_t context, capacity, used = 0;
   Weights weights;
@@ -397,7 +402,7 @@ struct NemoChonk::Impl final {
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows, uint32_t imagePatches)
       : backend(device), source(directory), storage(device, {}), context(window), capacity(rows),
         text(backend, rows, window) {
-    checkParameters(directory, imagePatches != 0);
+    paramsDigest = checkParameters(directory, imagePatches != 0);
     Loader(source, nullptr).load();
     if (imagePatches) {
       Loader(source, nullptr).vision();
@@ -443,6 +448,23 @@ struct NemoChonk::Impl final {
                        cache("predictor index", positions * SPARSE_INDEX_WIDTH),
                        cache("predictor index scales", positions)});
     return buffers;
+  }
+
+  // Disk order is layer-major, including the predictor last. Its BF16
+  // keys and values have no scale plane. The page pool pins the extent
+  // until all asynchronous reads and writes referencing its bytes end.
+  void visitPage(uint32_t page, auto visit) const {
+    const auto pages = pageCount(context);
+    if (page >= pages || history.empty()) throw std::out_of_range("Nano cache page");
+    for (const auto &layer : history) {
+      for (const auto *buffer : {&layer.keys, &layer.keyScales, &layer.values, &layer.valueScales,
+                                 &layer.index, &layer.indexScales}) {
+        if (!*buffer) continue;
+        const size_t bytes = buffer->sizeBytes() / pages;
+        auto *base = static_cast<std::byte *>(buffer->contents());
+        visit(base, bytes);
+      }
+    }
   }
 
   // Only the selected verification slot is live. The others can contain
@@ -685,6 +707,9 @@ metal::CommandTicket NemoChonk::submit(std::span<const uint32_t> tokens, bool la
   pages = pages.first(count);
   if (std::ranges::any_of(pages, [&](uint32_t p) { return p >= pageCount(impl_->context); }))
     throw std::invalid_argument("invalid Nano cache page");
+  // The predictor has no row for token zero. A recycled first page
+  // must not carry a prior prompt's unused bytes into a persistent slot.
+  if (!length()) clearPage(pages.front());
   std::memcpy(impl_->text.pages.contents(), pages.data(), pages.size_bytes());
   return impl_->forward(tokens, last, std::move(completion), proposals, options);
 }
@@ -723,6 +748,26 @@ void NemoChonk::commit(uint32_t acceptedProposals) {
   impl_->pending = 0;
 }
 
+std::string NemoChonk::cacheNamespace() const {
+  // Fingerprint the files actually opened by the loader. Resolution paths
+  // may be symlinks recreated at launch. Each identity includes device,
+  // inode, size and nanosecond mtime, so no shard data has to be reread.
+  std::set<std::array<int64_t, 5>> shards;
+  for (const auto &name : impl_->source.names(""))
+    shards.insert(impl_->source.require(name).file->identity());
+  impl_->source.checkUnchanged();
+  // Bump the layout tag on any change to the byte order or semantics.
+  std::ostringstream identity;
+  identity << "splash-nano-kv-v1-mtp-shift1-gdp-v1\n" << impl_->paramsDigest << '\n'
+           << kLayers << ' ' << kv::kPageTokens << ' ' << pageBytes() << ' ' << stateBytes()
+           << " vision " << bool(impl_->encoder) << '\n';
+  for (const auto &shard : shards) {
+    for (const auto field : shard) identity << field << ' ';
+    identity << '\n';
+  }
+  return weightDigest(identity.str());
+}
+
 uint64_t NemoChonk::pageBytes() {
   const uint64_t targetLayers = static_cast<uint64_t>(std::ranges::count(kLayers, '*'));
   const uint64_t targetPerToken = 2 * (SPARSE_MQA_WIDTH + SPARSE_MQA_WIDTH / 128u) + SPARSE_INDEX_WIDTH + 1u;
@@ -738,26 +783,45 @@ metal::AllocationResult NemoChonk::acquireHistory(const metal::AllocationAdmissi
 void NemoChonk::releaseHistory() { impl_->history.clear(); }
 
 void NemoChonk::copyPage(uint32_t from, uint32_t to) {
-  if (std::max(from, to) >= pageCount(impl_->context)) throw std::out_of_range("Nano cache page");
-  for (auto &layer : impl_->history)
-    for (const auto &buffer :
-         {layer.keys, layer.keyScales, layer.values, layer.valueScales, layer.index, layer.indexScales}) {
-      if (!buffer) continue;
-      auto *base = static_cast<uint8_t *>(buffer.contents());
-      const size_t bytes = buffer.sizeBytes() / pageCount(impl_->context);
-      std::memmove(base + to * bytes, base + from * bytes, bytes);
-    }
+  if (to >= pageCount(impl_->context)) throw std::out_of_range("Nano cache page");
+  impl_->visitPage(from, [&](std::byte *base, size_t bytes) {
+    std::memmove(base + to * bytes, base + from * bytes, bytes);
+  });
 }
 
 void NemoChonk::clearPage(uint32_t page) {
-  if (page >= pageCount(impl_->context)) throw std::out_of_range("Nano cache page");
-  for (auto &layer : impl_->history)
-    for (const auto &buffer :
-         {layer.keys, layer.keyScales, layer.values, layer.valueScales, layer.index, layer.indexScales}) {
-      if (!buffer) continue;
-      const size_t bytes = buffer.sizeBytes() / pageCount(impl_->context);
-      std::memset(static_cast<uint8_t *>(buffer.contents()) + page * bytes, 0, bytes);
-    }
+  impl_->visitPage(page, [&](std::byte *base, size_t bytes) { std::memset(base + page * bytes, 0, bytes); });
+}
+
+uint64_t NanoSlotFormat::payloadBytes(kv::Component part) {
+  return part == kv::Component::Base ? NemoChonk::pageBytes() : 0;
+}
+
+std::vector<std::span<const std::byte>> NanoSlotFormat::transferSpans(
+    const NemoChonk &model, std::span<const uint32_t> pages, kv::Component part) {
+  if (pages.size() != 1 || part != kv::Component::Base)
+    throw std::invalid_argument("invalid Nano KV slot");
+  std::vector<std::span<const std::byte>> spans;
+  spans.reserve(model.impl_->history.size() * 6);
+  size_t size = 0;
+  model.impl_->visitPage(pages.front(), [&](const std::byte *base, size_t bytes) {
+    spans.emplace_back(base + pages.front() * bytes, bytes);
+    size += bytes;
+  });
+  if (size != payloadBytes()) throw std::logic_error("Nano KV slot size mismatch");
+  return spans;
+}
+
+void NanoSlotFormat::scatterPage(std::span<const std::byte> data, const NemoChonk &model,
+                                 std::span<const uint32_t> pages, kv::Component part) {
+  if (pages.size() != 1 || part != kv::Component::Base || data.size() != payloadBytes())
+    throw std::invalid_argument("invalid Nano KV payload");
+  model.impl_->visitPage(pages.front(), [&](std::byte *base, size_t bytes) {
+    if (data.size() < bytes) throw std::logic_error("short Nano KV slot");
+    std::memcpy(base + pages.front() * bytes, data.data(), bytes);
+    data = data.subspan(bytes);
+  });
+  if (!data.empty()) throw std::logic_error("extra Nano KV bytes");
 }
 
 } // namespace splash::model

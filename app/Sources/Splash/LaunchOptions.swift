@@ -28,9 +28,21 @@ struct LaunchOptions: View {
                     let open = Binding(get: { expanded.contains(section) }, set: { show in
                         if show { expanded.insert(section) } else { expanded.remove(section) }
                     })
-                    OptionDisclosure(title: section.rawValue, open: open, hint: group.preview, count: group.count, scroll: row)
+                    let nanoCache = family.isNano && section == .cache
+                    OptionDisclosure(title: nanoCache ? "Prompt Cache" : section.rawValue, open: open,
+                                     hint: nanoCache ? "RAM · SSD" : group.preview, count: group.count, scroll: row)
                         .padding(.leading, 14)
                     if open.wrappedValue {
+                        if nanoCache {
+                            Text(state.options["--max-cache-disk", nano: true] == "0"
+                                 ? "Nano keeps exact prompt checkpoints in RAM."
+                                 : "Nano saves exact checkpoints in the background and moves older prompts to the SSD as needed. Persistent files use a separate “nemo” subfolder.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.leading, 42)
+                        }
                         ForEach(group.options) { option in
                             if option.flag == "--sampling-default" {
                                 SamplingRows(family: family, more: $more, scroll: row)
@@ -75,7 +87,7 @@ struct LaunchOptions: View {
 
     /// The options of `section` the models of `family` can use.
     nonisolated static func options(_ section: LaunchOption.Section, for family: ModelFamily) -> [LaunchOption] {
-        LaunchOption.all.filter { $0.section == section && family.uses($0.flag) }
+        LaunchOption.options(nano: family.isNano).filter { $0.section == section && family.uses($0.flag) }
     }
 
     struct OptionGroup: Identifiable {
@@ -104,8 +116,8 @@ struct LaunchOptions: View {
             let items = options(section, for: family).filter { !NetworkHosting.flags.contains($0.flag) }
             guard !items.isEmpty else { return nil }
             let count = items.reduce(0) { total, option in
-                guard let value = settings[option.flag] else { return total }
-                return total + (option.flag == "--sampling-default" ? Sampling.values(value).count : 1)
+                guard settings.modified(option.flag, for: family) else { return total }
+                return total + (option.flag == "--sampling-default" ? Sampling.values(settings[option.flag]).count : 1)
             }
             return OptionGroup(id: section, options: items, count: count)
         }
@@ -378,7 +390,9 @@ private struct OptionRow: View {
 
     var body: some View {
         @Bindable var state = state
-        let whole = Binding(get: { state.options[option.flag] }, set: { state.options[option.flag] = $0 })
+        let settings = state.options.showing(family)
+        let whole = Binding(get: { state.options[option.flag, nano: family.isNano] },
+                            set: { state.options[option.flag, nano: family.isNano] = $0 })
         let value = part.map { part in
             Binding(get: { Sampling.values(whole.wrappedValue)[part.name] },
                     set: { new in
@@ -387,7 +401,7 @@ private struct OptionRow: View {
                         whole.wrappedValue = Sampling.stored(values)
                     })
         } ?? whole
-        let applies = option.applies(state.options)
+        let applies = option.applies(settings)
         let takes = { family.takes(option.flag, $0) }
         VStack(alignment: .leading, spacing: 6) {
             Group {
@@ -416,8 +430,8 @@ private struct OptionRow: View {
             }
             .disabled(!applies)
             .environment(\.optionRowHovered, hovered)
-            .environment(\.optionRowModified, value.wrappedValue != nil)
-            .environment(\.optionRowNeeds, option.lacks(state.options))
+            .environment(\.optionRowModified, part == nil ? settings.modified(option.flag, for: family) : value.wrappedValue != nil)
+            .environment(\.optionRowNeeds, option.lacks(settings))
             .contentShape(.rect)
             .onHover { hovered = $0 }
             // Its value changes at once, as a control's does: animated with the page, the value
@@ -425,7 +439,7 @@ private struct OptionRow: View {
             // moves with the page as one (`geometryGroup`), laid out in it at once.
             .transaction { $0.animation = nil }
             .geometryGroup()
-            if let warning = option.warning(state.options)
+            if let warning = option.warning(settings)
                 ?? value.wrappedValue.flatMap({ family.refusal(option.flag, $0) ?? family.caution(option.flag, $0) }) {
                 // As a row of the page comes and goes, a warning in place of another too: it faded
                 // in over the rows moving down to make room for it, and out under those moving up

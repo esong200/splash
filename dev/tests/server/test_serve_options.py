@@ -374,6 +374,21 @@ def native_command_lines():
 
 
 class ServeOptionsTests(unittest.TestCase):
+    def test_resident_prefix_tiers(self):
+        for size, persistent in (("0", False), ("32G", False), ("32G", True)):
+            options = ["--sparse-kv-memory", "8G", "--max-cache-disk", size]
+            if persistent:
+                options += ["--persistent-cache", "--cache-dir", "/tmp/nano-cache"]
+            args = api.parse_args([*SERVER_ARGS, *options])
+            api._resident_options(args)
+            command = api._native_command(args, args.model_root)
+            self.assertEqual(command[5], "0" if size == "0" else str(32 << 30))
+            self.assertEqual(
+                command[command.index("--sparse-kv-memory") + 1], str(8 << 30)
+            )
+            self.assertEqual("--persistent-cache" in command, persistent)
+            self.assertEqual("--cache-dir" in command, persistent)
+
     def test_resident_options_match_the_layout(self):
         args = api.parse_args(
             [*SERVER_ARGS, "--max-context", "1048576", "--gpu-share", "65"]
@@ -392,7 +407,6 @@ class ServeOptionsTests(unittest.TestCase):
             self.assertEqual(command[command.index(flag) + 1], value)
         for flag, value in (
             ("--max-concurrent-requests", "2"),
-            ("--max-cache-disk", "1G"),
             ("--expert-memory", "8G"),
             ("--kv-format", "nvfp4"),
             ("--state-format", "bf16"),

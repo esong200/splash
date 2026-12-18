@@ -3,10 +3,13 @@
 #include "metal/MetalBackend.hpp"
 #include "ops/PagedKv.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace splash {
 struct ModelRequest;
@@ -15,6 +18,20 @@ struct ModelRequest;
 namespace splash::model {
 
 class WeightMemory;
+class NemoChonk;
+
+// One full sparse page in a single base slot. Its layers have different
+// element widths, so the planes travel as bytes in their native order.
+struct NanoSlotFormat final {
+  static constexpr kv::Components components() noexcept { return kv::componentBit(kv::Component::Base); }
+  static constexpr NanoSlotFormat layout() noexcept { return {}; }
+  bool operator==(const NanoSlotFormat &) const = default;
+  static uint64_t payloadBytes(kv::Component part = kv::Component::Base);
+  static std::vector<std::span<const std::byte>> transferSpans(
+      const NemoChonk &model, std::span<const uint32_t> pages, kv::Component part);
+  static void scatterPage(std::span<const std::byte> data, const NemoChonk &model,
+                          std::span<const uint32_t> pages, kv::Component part);
+};
 
 struct NemoDraftOptions final {
   uint32_t allowMask = 0;
@@ -54,6 +71,12 @@ public:
   [[nodiscard]] std::span<const float> draftLogits(uint32_t index) const;
   void commit(uint32_t acceptedProposals);
   [[nodiscard]] std::span<const float> logits() const;
+  using SlotFormat = NanoSlotFormat;
+  static constexpr SlotFormat layout() noexcept { return {}; }
+  static constexpr kv::PageForm form(uint32_t) noexcept { return kv::PageForm::Full; }
+  // Persistent cache identity, from the loaded checkpoint and the exact
+  // storage layouts of its KV, predictor and recurrent state.
+  [[nodiscard]] std::string cacheNamespace() const;
   static uint64_t pageBytes();
   static constexpr uint32_t pageCount(uint32_t context) {
     // The engine reserves a complete verify block at the last position,
@@ -70,6 +93,7 @@ public:
   [[nodiscard]] uint32_t length() const noexcept;
 
 private:
+  friend struct NanoSlotFormat;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

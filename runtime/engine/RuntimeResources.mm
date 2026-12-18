@@ -62,14 +62,9 @@ void requireStartupHeadroom(const MemoryGovernor::HostMemoryProvider &hostMemory
   throw metal::MetalAllocationError(startMemoryRefusal(why.str()), metal::AllocationFailure::HostPressure);
 }
 
-// The format of a persistent cache's files and of what its copies hold. A
-// change to either, such as a fix to a kernel that writes KV or state or a
-// change to the block identities its labels record (blockIdentity), bumps
-// it, so that no start takes back copies of the old one.
+// Bump for changes to file format, block identity or the data saved by a kernel.
 constexpr uint32_t kPersistentCacheFormat = 2;
-// How long a start waits for the cache directory another process holds: one
-// that is closing has finished its flush, or been stopped by the server, by
-// then (supervision::kStop).
+// Allow a closing server time to finish flushing and release the lock.
 constexpr std::chrono::seconds kCacheLockWait{20};
 static_assert(kCacheLockWait > supervision::kStop);
 // A cache nobody opened or wrote for this long is removed at the next start,
@@ -95,11 +90,8 @@ struct KvFile final {
   model::SlotFile::Options options;
 };
 
-// A persistent tier's directory under root and its files, each with its
-// slots' size and options, empty when another process holds the directory or
-// it cannot be used: the tier then keeps temporary files, as without one. A
-// root it makes is excluded from backups. The KV files' records keep labels
-// of kvLabelBytes.
+// An unavailable root or lock returns empty, allowing fallback to temporary files.
+// Exclude newly created roots from backups.
 PersistentCacheFiles openPersistentCache(const std::filesystem::path &root,
                                          const std::string &cacheNamespace,
                                          const std::vector<KvFile> &kvFiles, uint32_t kvLabelBytes,
@@ -143,9 +135,7 @@ PersistentCacheFiles openPersistentCache(const std::filesystem::path &root,
   }
 }
 
-// The disk tier's startup line: where its files are, its limit and why, its
-// write budget and what it caps when one is set, what it holds and stages
-// through, and how to turn it off.
+// Report file location, effective space and write limits, staging and how to disable the tier.
 void reportDiskTier(const DiskSpace &space, const model::DiskBudget &budget, uint64_t writesPerDay,
                     std::string_view files, uint64_t kvSlotBytes, uint64_t stateBytes) {
   std::ostringstream line;
@@ -180,10 +170,7 @@ void reportDiskTier(const DiskSpace &space, const model::DiskBudget &budget, uin
   logLine(line.str());
 }
 
-// The SSD cache tier as a start opens its files (openDiskTier): its budget,
-// its state and KV files, a persistent tier's directory, and its volume's
-// measure; none of them when it is off, and no KV file when that alone
-// could not be made.
+// The tier can serve states alone if a temporary KV file failed to open.
 struct DiskTier final {
   std::shared_ptr<model::DiskBudget> budget;
   std::shared_ptr<model::SlotFile> states;
@@ -194,33 +181,19 @@ struct DiskTier final {
   std::string offReason;
 };
 
-// Opens the tier's files where the disk takes them, with `quotaBytes` (none
-// leaves it off), each with its slots' size and options: a persistent tier
-// keeps its files in a cache directory of its own; when another process
-// holds it or it cannot be used, the tier keeps temporary files, as without
-// one. The automatic tier opens files only on a volume where its limit would
-// hold two states and 1 GiB of KV: a persistent tier's root, whose caches
-// nobody holds count as the tier's, else the temporary files'. A relaunch
-// whose plan spills (`relaunchSpills`) opens temporary files whatever room
-// their volume has: the first engine's context it keeps may rest on the
-// tier's KV, and the room bounds each request's commitment instead
-// (Engine::admitSpill). Every start removes the root's stale caches.
+// Prefer a persistent root, falling back to temporary files. Auto requires room for two
+// states and 1 GiB of KV. A relaunch with an existing spill plan opens temporary files even
+// below that minimum and limits each request by available space. Always prune stale entries.
 DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &cacheNamespace,
                       uint64_t quotaBytes, const std::vector<KvFile> &kvFiles, uint32_t kvLabelBytes,
                       uint64_t stateBytes, const model::SlotFile::Options &stateOptions, bool relaunchSpills) {
   DiskTier tier;
-  // The cache root's caches nobody holds, this start's own included, looked
-  // at once: they are room an automatic persistent tier may take, the stale
-  // ones go once this start holds its own, and the rest share the root's
-  // limit with a persistent tier (DiskSpace).
+  // Unlocked caches count towards available space, including this process's before it takes the lock.
   const std::vector<CacheDirectory::Idle> rootCaches =
       config.cacheRoot.empty() ? std::vector<CacheDirectory::Idle>{} : CacheDirectory::idle(config.cacheRoot);
   const uint64_t stateSlotBytes = model::SlotFile::slotBytesFor(stateBytes);
   if (quotaBytes) {
-    // A write budget, when one is set, refills on the awake clock the
-    // engine schedules its wake-ups on (awakeMilliseconds), so a write it
-    // holds back is taken up again when the budget admits it. Without one
-    // every write passes.
+    // Refill on the same awake clock as engine wake-ups. Unlimited by default.
     tier.budget = std::make_shared<model::DiskBudget>(quotaBytes);
     if (config.cacheDiskWritesPerDay)
       tier.budget->setWriteBudget(config.cacheDiskWritesPerDay);
@@ -262,9 +235,7 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
       tier.budget.reset();
     }
   }
-  // After the open, which holds this start's own cache: a held one stays.
-  // The stale ones go, and the others share the root's limit with the
-  // tier.
+  // Prune after taking our lock. Other caches share the remaining quota.
   std::vector<CacheDirectory::Idle> otherCaches = CacheDirectory::removeStale(rootCaches, kStaleCache);
   std::erase_if(otherCaches,
                 [&](const CacheDirectory::Idle &cache) { return cache.path.filename() == cacheNamespace; });
@@ -282,12 +253,8 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
     tier.kv.clear();
     logLine("SSD cache KV storage disabled; state storage remains enabled (", error.what(), ").");
   }
-  // The volume sizes the tier before it takes anything back, read through
-  // diskVolume, the probe the automatic quota reads it with before the files
-  // open, for the folder they opened in: a persistent tier's root, which holds
-  // the other caches nobody holds too, else the temporary files' directory.
-  // Its links are resolved now, so that a measure after the folder went still
-  // reads the volume that holds the open files.
+  // Measure the chosen volume before adoption. Resolve links while the directory exists.
+  // Only persistent files share the root's free space with other idle caches.
   std::vector<std::shared_ptr<model::SlotFile>> files{tier.states};
   files.insert(files.end(), tier.kv.begin(), tier.kv.end());
   const std::filesystem::path directory =
@@ -1223,17 +1190,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   }
 
   try {
-    // The tier's files open now, where the disk takes them (openDiskTier):
-    // the plan set the staging aside without asking it, and where they do
-    // not open the staging stays unused. A plan that spills takes the room
-    // the tier's volume leaves active KV, and spills only where its KV file
-    // opened: its floors can only shrink. A relaunch whose plan spills opens
-    // them whatever room the volume has, as the first engine's context it
-    // keeps may rest on them.
+    // The volume bounds the spill plan after staging is set aside. A relaunch keeps its first
+    // engine's context even on a nearly full volume. Unused staging remains unallocated.
     const std::string cacheNamespace = persistentCacheNamespace(cacheIdentity, states);
-    // The KV files' slots hold a block's parts as the tier lays them out,
-    // checksummed by segment when persistent, and the writes of every file
-    // hold back while a step waits for reads.
+    // Checksum each slot by segment. Writes yield to urgent reads.
     std::vector<KvFile> kvFiles;
     for (const kv::Component part : kv::kAllComponents)
       if (kvLayout.components() & kv::componentBit(part))
@@ -1249,13 +1209,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         activeLimitBytes = std::min(activeLimitBytes, disk.budget->activeLimitBytes());
       memoryPlan = requirePlan();
     }
-    // Whether the run spills is settled now, after the stores were sized: an
-    // automatic expert store laid out beside a spill the plan no longer
-    // makes (the tier turned off or its KV file did not open) loads again
-    // with the floor the plan's spill gives (expertFloorShare) where that
-    // floor is another (keepsFloor). The plan holds the store at its cap
-    // whatever its floor, and is made again with it. The stores are final
-    // now, and the start reports them.
+    // If spill availability changed the expert store floor, reload with the final share and
+    // replan. The plan already holds the store at its cap regardless of the floor.
     const double servedShare = expertFloorShare(memoryPlan.breakdown().kvSpill.enabled);
     if (!keepsFloor(loadOptions, servedShare, streamable)) {
       loadOptions.expertFloorShare = servedShare;
@@ -1386,10 +1341,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (spill.enabled)
       if (const metal::AllocationResult runway = kvPool->fillRunway(kv::PageForm::Index); !runway)
         throw metal::MetalAllocationError("the KV pool's Index runway was refused", runway.failure);
-    // The ledger's accounts of the KV pages and the lane states, which it
-    // reads from their storage. The engine registers the cache and its own
-    // victims as it is built, and the model's pools follow
-    // (ServingRuntime::start).
+    // Charge KV and states here. The engine registers cache and victims, then the model adds its pools.
     MemoryLedger &ledger = memoryGovernor->ledger();
     ledger.addAccount("kv", [pages = kvPages.get()] { return pages->actualAllocatedBytes(); });
     ledger.addAccount("states", [states = stateStorage.get()] { return states->actualAllocatedBytes(); });
@@ -1453,7 +1405,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   }
 }
 
-RuntimeResources::~RuntimeResources() {
+RuntimeResources::~RuntimeResources() = default;
+
+CacheSession::~CacheSession() {
   stopProbation();
   if (persistentCache_.directory) {
     for (const auto &file : persistentCache_.kv)
@@ -1462,44 +1416,43 @@ RuntimeResources::~RuntimeResources() {
   }
 }
 
-void RuntimeResources::adoptPersistentCache() {
-  if (!persistentCache_.directory)
+template<class Tier, class Adopt>
+static void adoptCache(PersistentCacheFiles &saved, Cache &cache, Tier *tier, Adopt adopt) {
+  if (!saved.directory)
     return;
-  CacheDirectory &directory = *persistentCache_.directory;
+  CacheDirectory &directory = *saved.directory;
   if (!directory.coldReason().empty())
     logLine("Persistent cache emptied: ", directory.coldReason(), ".");
   std::vector<PersistedKv> blocks;
-  for (size_t index = 0; index < persistentCache_.kv.size(); ++index) {
+  for (size_t index = 0; index < saved.kv.size(); ++index) {
     const kv::Component part = kv::kAllComponents[index];
-    for (const model::SlotRecord &record : persistentCache_.kv[index]->records())
+    for (const model::SlotRecord &record : saved.kv[index]->records())
       blocks.push_back({record.label,
-                        [this, record, part](std::shared_ptr<KvDiskSlot> into) {
-                          return kvTier_->adopt(record, part, std::move(into));
+                        [tier, record, part](std::shared_ptr<KvDiskSlot> into) {
+                          return tier->adopt(record, part, std::move(into));
                         },
                         part});
   }
-  // The restore points the state file's records describe, those past the
-  // end of a file cut short included, as it opened: finishAdoption() lets
-  // go of its records.
-  const std::optional<model::SlotFile::CutShort> &statesCut = persistentCache_.states->cutShort();
-  const size_t points = persistentCache_.states->records().size() + (statesCut ? statesCut->cut : 0);
+  // Count even truncated state records before finishAdoption releases them.
+  const std::optional<model::SlotFile::CutShort> &statesCut = saved.states->cutShort();
+  const size_t points = saved.states->records().size() + (statesCut ? statesCut->cut : 0);
   std::vector<PersistedState> states;
-  for (const model::SlotRecord &record : persistentCache_.states->records())
-    states.push_back({record.label, [this, record](uint32_t tokens) {
-                        return stateStorage_->adopt(record, tokens);
+  for (const model::SlotRecord &record : saved.states->records())
+    states.push_back({record.label, [adopt, record](uint32_t tokens) {
+                        return adopt(record, tokens);
                       }});
-  const CacheAdoption adoption = cache_->adopt(std::move(blocks), std::move(states));
-  for (const auto &file : persistentCache_.kv)
+  const CacheAdoption adoption = cache.adopt(std::move(blocks), std::move(states));
+  for (const auto &file : saved.kv)
     file->finishAdoption();
-  persistentCache_.states->finishAdoption();
+  saved.states->finishAdoption();
   logLine("Persistent cache ", directory.path().string(), ": took back ", adoption.states,
           " restore points over ", adoption.blocks, " KV blocks (", adoption.bytes / kMiB,
           " MiB); left ", adoption.dropped, " copies behind.",
           directory.uncleanExit() ? " The last process did not stop cleanly." : "");
   // A file cut short, one line each: what was wrong, and what the start
   // took back of the restore points the state file's records describe.
-  std::vector<const model::SlotFile *> files{persistentCache_.states.get()};
-  for (const auto &file : persistentCache_.kv)
+  std::vector<const model::SlotFile *> files{saved.states.get()};
+  for (const auto &file : saved.kv)
     files.push_back(file.get());
   for (const model::SlotFile *file : files)
     if (const std::optional<model::SlotFile::CutShort> &cut = file->cutShort())
@@ -1509,9 +1462,48 @@ void RuntimeResources::adoptPersistentCache() {
               points, " restore points the records describe; requests recompute what the others held.");
 }
 
+void RuntimeResources::adoptPersistentCache() {
+  adoptCache(persistentCache_, *cache_, kvTier_.get(),
+             [this](const auto &record, uint32_t tokens) { return stateStorage_->adopt(record, tokens); });
+}
+
+ResidentCache::ResidentCache(const RuntimeResourcesConfig &config, model::ResidentDecoder &target, KvPool &pool) {
+  const auto quota = config.cacheDisk.automatic ? kAutomaticCacheDiskBytes : config.cacheDisk.bytes;
+  using Tier = BasicKvPageTier<model::NemoChonk>;
+  DiskTier disk;
+  Tier *pages = nullptr;
+  if (quota) {
+    auto readers = std::make_shared<model::SsdReaders>(Tier::kWholeRestoreReaders);
+    const model::SlotFile::Options options{.deferWrites = readers->criticalBusyProbe()};
+    const auto name = target.nemo().cacheNamespace().substr(0, CacheDirectory::kNamespaceDigits);
+    disk = openDiskTier(config, name, quota, {{model::SlotFile::slotBytesFor(target.nemo().pageBytes()), options}},
+                        kvSlotLabelBytes(false), target.stateBytes(), options, false);
+    if (disk.states && !disk.kv.empty()) {
+      files = std::move(disk.persistent);
+      space = std::move(disk.space);
+      target.setStateFile(disk.states);
+      auto store = std::make_unique<Tier>(target.nemo(), model::NanoSlotFormat{}, disk.kv, readers);
+      pages = store.get();
+      tier = std::move(store);
+    }
+  }
+  cache = std::make_unique<Cache>(pool, pages, pages ? disk.budget : nullptr);
+  cache->sparseHistory(config.cacheHistorySpacingTokens);
+  cache->idlePrefixLimit(config.sparseKvMemory.value_or(uint64_t{8} << 30), target);
+  if (space) cache->setDiskMeasure([this] { space->measure(); });
+  if (!pages && quota) cache->setDiskOff(disk.offReason.empty() ? "KV storage unavailable" : disk.offReason);
+  adoptCache(files, *cache, pages, [&target](const auto &record, uint32_t tokens) {
+    return target.adoptState(record, tokens);
+  });
+}
+
 void RuntimeResources::beginServing() {
   startScope_.reset();
   memoryGovernor_->ledger().close(startClaim_);
+  session_.beginServing();
+}
+
+void CacheSession::beginServing() {
   CacheDirectory *directory = persistentCache_.directory.get();
   if (!directory)
     return;
@@ -1535,7 +1527,7 @@ void RuntimeResources::beginServing() {
   });
 }
 
-void RuntimeResources::engineFailed() noexcept {
+void CacheSession::engineFailed() noexcept {
   CacheDirectory *directory = persistentCache_.directory.get();
   if (!directory)
     return;
@@ -1548,7 +1540,7 @@ void RuntimeResources::engineFailed() noexcept {
   }
 }
 
-void RuntimeResources::stopProbation() noexcept {
+void CacheSession::stopProbation() noexcept {
   {
     std::lock_guard lock(probationMutex_);
     probationStopped_ = true;
@@ -1558,14 +1550,14 @@ void RuntimeResources::stopProbation() noexcept {
     probation_.join();
 }
 
-bool RuntimeResources::closePersistentCache() {
+bool CacheSession::close(Cache &cache) {
   if (!persistentCache_.directory)
     return true;
   stopProbation();
   // Each file runs its operations in order, a freed slot's punch, which clears
   // its record, first; no copy goes, and no punch starts, past kDrain.
   const auto drainEnd = AwakeClock::now() + supervision::kDrain;
-  cache_->closePersistentTier(drainEnd);
+  cache.closePersistentTier(drainEnd);
   std::vector<std::shared_ptr<model::SlotFile::Operation>> kv;
   for (const auto &file : persistentCache_.kv) {
     file->seal(drainEnd);

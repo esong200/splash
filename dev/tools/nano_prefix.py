@@ -2,6 +2,12 @@
 
     python dev/tools/nano_prefix.py --port 18134 --prompt-tokens 8192
 
+For the SSD test, enable persistent caching and run these commands on the
+same model and cache directory, stopping the server cleanly between them.
+
+    python dev/tools/nano_prefix.py --port 18134 --seed-disk build/seed.json
+    python dev/tools/nano_prefix.py --port 18134 --check-disk build/seed.json
+
 Compares warm greedy replies to cold controls. Run without concurrent clients
 so the engine-wide target prefill counter measures exactly one request.
 Chat does not return raw generated IDs, so the IDs compared here are those
@@ -75,18 +81,22 @@ def prompt(args, model, color):
     raise ValueError(f"Could not construct the requested prompt length (got {size})")
 
 
-def prefill_rows(port):
+def idle_status(port):
     status = request(port, "/status")
     if status["transport"]["status_stale"] or status["active_requests"]:
         raise RuntimeError("Use an idle, isolated server for row counts")
-    return status["draft_context"]["target_prefill_rows"]
+    return status
 
 
-def run(args, model, color, out):
-    salt = secrets.token_hex(16)
+def prefill_rows(port):
+    return idle_status(port)["draft_context"]["target_prefill_rows"]
 
-    def trial(case, body, *, hit=False, fresh=False):
-        before = prefill_rows(args.port)
+
+def run(args, model, color, out, seed=None):
+    salt = seed["salt"] if seed else secrets.token_hex(16)
+
+    def trial(case, body, *, hit=False, fresh=False, source=None):
+        before = idle_status(args.port)
         start = time.monotonic()
         response = request(
             args.port,
@@ -100,7 +110,14 @@ def run(args, model, color, out):
             ),
         )
         elapsed = time.monotonic() - start
-        rows = prefill_rows(args.port) - before
+        after = idle_status(args.port)
+        rows = (
+            after["draft_context"]["target_prefill_rows"]
+            - before["draft_context"]["target_prefill_rows"]
+        )
+        disk_tokens = (
+            after["cache"]["reused_disk_tokens"] - before["cache"]["reused_disk_tokens"]
+        )
         choice = response["choices"][0]
         text = choice["message"].get("content") or ""
         ids = request(args.port, "/tokenize", {"content": text})["tokens"]
@@ -116,6 +133,7 @@ def run(args, model, color, out):
             prompt=total,
             cached=cached,
             prefilled=rows,
+            disk_tokens=disk_tokens,
             prefix=details["prefix_tokens"],
             state=details["state_source"],
             ttft_ms=round(timing["prompt_ms"], 2),
@@ -148,14 +166,55 @@ def run(args, model, color, out):
             raise AssertionError(
                 f"{name}: inconsistent skipped and computed row counts"
             )
-        if hit:
+        if hit or source:
             if cached <= 0 or not details["state_source"]:
                 raise AssertionError(f"{name}: no prompt reuse")
         elif cached or details["prefix_tokens"]:
             raise AssertionError(f"{name}: unexpected prefix hit")
+        if source:
+            # Non-thinking Tekken requests append two delimiters. A replay
+            # can resume at the last complete 32-token page preceding them.
+            boundary = (total - 2) // 32 * 32
+            if cached != boundary:
+                raise AssertionError(f"{name}: cached {cached}, expected {boundary}")
+            expected_disk = cached if source == "disk" else 0
+            if record["state"] != source or disk_tokens != expected_disk:
+                raise AssertionError(
+                    f"{name}: expected {source} state and {expected_disk} disk tokens"
+                )
+        if args.seed_disk or args.check_disk:
+            if total != args.prompt_tokens:
+                raise AssertionError(f"{name}: prompt length changed")
+            # Compare generated text, re-tokenization, finish reason and MTP
+            # counters across the cold run, disk restoration and promotion.
+            return {
+                k: record[k]
+                for k in (
+                    "tokens",
+                    "finish",
+                    "text_sha256",
+                    "retokenized_ids",
+                    "drafted",
+                    "accepted",
+                )
+            }
         return text, ids, record["tokens"], record["finish"]
 
     first = prompt(args, model, color)
+    if args.seed_disk or args.check_disk:
+        digest = hashlib.sha256(json.dumps(first, sort_keys=True).encode()).hexdigest()
+        if seed:
+            if seed["prompt_sha256"] != digest:
+                raise AssertionError("Prompt changed since the seed run")
+            expected = seed["result"]
+            if trial("restore", first, source="disk") != expected:
+                raise AssertionError("SSD restore differs from the cold greedy result")
+        else:
+            expected = trial("seed", first)
+        if not args.disk_only and trial("warm", first, source="memory") != expected:
+            raise AssertionError("RAM replay differs from the cold greedy result")
+        return dict(salt=salt, prompt_sha256=digest, result=expected)
+
     initial = trial("cold", first)
     if trial("repeat", first, hit=True) != initial:
         raise AssertionError("Warm repeat differs from the cold greedy result")
@@ -190,6 +249,18 @@ def main():
     cli.add_argument("--prompt-tokens", type=int, default=8192)
     cli.add_argument("--tokens", type=int, default=64)
     cli.add_argument("--out", type=Path)
+    disk = cli.add_mutually_exclusive_group()
+    disk.add_argument(
+        "--seed-disk", type=Path, help="Write a synthetic restart manifest"
+    )
+    disk.add_argument(
+        "--check-disk", type=Path, help="Replay a manifest after a clean restart"
+    )
+    cli.add_argument(
+        "--disk-only",
+        action="store_true",
+        help="Skip RAM checks when testing a small RAM budget",
+    )
     group = cli.add_mutually_exclusive_group()
     group.add_argument("--text-only", action="store_true")
     group.add_argument("--image-only", action="store_true")
@@ -197,15 +268,55 @@ def main():
     model = request(args.port, "/v1/models")["data"][0]
     limit = model["max_model_len"]
     print(f"model={model['id']} context={limit}", flush=True)
+    path = args.seed_disk or args.check_disk
+    if args.disk_only and not path:
+        cli.error("--disk-only requires --seed-disk or --check-disk")
+    cases = {"text": None, "image": "RED"}
+    if args.image_only:
+        del cases["text"]
+    if args.text_only:
+        del cases["image"]
+    seed = None
+    if path:
+        if args.out and args.out.resolve() == path.resolve():
+            cli.error("Use separate paths for the manifest and --out")
+        status = idle_status(args.port)
+        if not status["disk"]["persistent"]:
+            cli.error("Start an isolated server with persistent SSD caching enabled")
+        instance = status["instance"]["id"]
+        if args.check_disk:
+            seed = json.loads(path.read_text())
+            if seed["instance"] == instance:
+                cli.error("Stop and restart the server before checking the disk cache")
+            if seed["model"] != model["id"]:
+                cli.error("Restart with the model used to seed the disk cache")
+            args.prompt_tokens, args.tokens = seed["prompt_tokens"], seed["tokens"]
+            cases = {name: cases[name] for name in seed["cases"] if name in cases}
+            if not cases:
+                cli.error("No requested cases in this manifest")
+        if args.prompt_tokens < 2050:
+            cli.error(
+                "Use at least 2,050 tokens so the replay point reaches the SSD write threshold"
+            )
     if args.tokens < 4 or not 512 <= args.prompt_tokens <= limit - 2 * args.tokens - 64:
         cli.error(
             "Allow at least 512 prompt tokens, 4 output tokens and room for the follow-up"
         )
     with args.out.open("w") if args.out else nullcontext() as out:
-        if not args.image_only:
-            run(args, model["id"], None, out)
-        if not args.text_only:
-            run(args, model["id"], "RED", out)
+        results = {}
+        for name, color in cases.items():
+            results[name] = run(
+                args, model["id"], color, out, seed["cases"][name] if seed else None
+            )
+    if args.seed_disk:
+        manifest = dict(
+            instance=instance,
+            model=model["id"],
+            prompt_tokens=args.prompt_tokens,
+            tokens=args.tokens,
+            cases=results,
+        )
+        path.write_text(json.dumps(manifest, indent=2) + "\n")
     print("PASS")
 
 

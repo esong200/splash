@@ -1463,6 +1463,15 @@ class OptionError(Exception):
 
 def _resident_options(args):
     """Match the fixed layout of the resident target before spawning it."""
+    # A plain CLI launch keeps its RAM-only default. The Mac app supplies
+    # the model's own disk quota, persistence choice and RAM target.
+    if (
+        args.max_cache_disk is None
+        and not args.persistent_cache
+        and not args.max_cache_disk_writes
+        and args.cache_history_spacing == serve_options.DEFAULT_CACHE_HISTORY_SPACING
+    ):
+        args.max_cache_disk = 0
     for option in serve_options.SERVE_OPTIONS:
         if option.flag not in serve_options.RESIDENT_OPTIONS:
             continue

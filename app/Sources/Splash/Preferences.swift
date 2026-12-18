@@ -19,6 +19,7 @@ enum Preference {
     static let efforts = "efforts"
     /// The launch options set, by flag (`ServeSettings`).
     static let launchOptions = "launchOptions"
+    static let nanoCache = "nanoCache"
     /// The server and the download the app runs (`ChildRecord`), kept until they exit, to stop
     /// them on the next launch should the app quit without stopping them.
     static let serverPID = "serverPID"
@@ -52,6 +53,34 @@ struct ServeSettings: Equatable {
     /// (`Server.problem`).
     var takesWeights = false
 
+    // Keep the full Nano cache profile apart, including its own defaults.
+    // For a local path, the launch chooses a profile after verifying the family.
+    static let nanoDefaults = ["--sparse-kv-memory": "8G", "--max-cache-disk": "32G", "--persistent-cache": "true"]
+    var nanoCache = nanoDefaults
+    var usesNanoCache = false
+
+    func showing(_ family: ModelFamily) -> Self {
+        var settings = self
+        settings.usesNanoCache = family.isNano
+        return settings
+    }
+
+    subscript(flag: String, nano nano: Bool) -> String? {
+        get { nano && LaunchOption.nanoFlags.contains(flag) ? nanoCache[flag] : values[flag] }
+        set {
+            if nano && LaunchOption.nanoFlags.contains(flag) {
+                // The default item of a size menu sets nil. A switch set to nil is off.
+                nanoCache[flag] = newValue ?? (flag == "--persistent-cache" ? nil : Self.nanoDefaults[flag])
+            } else {
+                values[flag] = newValue
+            }
+        }
+    }
+
+    func modified(_ flag: String, for family: ModelFamily) -> Bool {
+        self[flag, nano: family.isNano] != (family.isNano ? Self.nanoDefaults[flag] : nil)
+    }
+
     /// Whether the model starts without its vision, as Text only has it (`--language-only`), which
     /// `splash serve` refuses beside a vision projector.
     var textOnly: Bool { values["--language-only"] == "true" }
@@ -60,8 +89,8 @@ struct ServeSettings: Equatable {
     var passedProjector: String? { textOnly ? nil : projector }
 
     subscript(flag: String) -> String? {
-        get { values[flag] }
-        set { values[flag] = newValue }
+        get { self[flag, nano: usesNanoCache] }
+        set { self[flag, nano: usesNanoCache] = newValue }
     }
 
     var port: Int { values["--port"].flatMap(Int.init) ?? Self.defaultPort }
@@ -71,12 +100,20 @@ struct ServeSettings: Equatable {
     static func current(_ defaults: UserDefaults) -> ServeSettings {
         var kept = defaults.dictionary(forKey: Preference.launchOptions) as? [String: String] ?? [:]
         if kept["--strict-thinking"] == "true" { kept["--strict-thinking"] = "on" }
-        return ServeSettings(values: kept.filter { flag, value in LaunchOption.all.contains { $0.flag == flag && $0.accepts(value) } })
+        var settings = ServeSettings(values: kept.filter { flag, value in LaunchOption.all.contains { $0.flag == flag && $0.accepts(value) } })
+        if let profile = defaults.dictionary(forKey: Preference.nanoCache) as? [String: String] {
+            for option in LaunchOption.nanoCache {
+                let value = profile[option.flag].flatMap { option.accepts($0) ? $0 : nil }
+                settings[option.flag, nano: true] = value
+            }
+        }
+        return settings
     }
 
     /// Keeps the options in UserDefaults; the key is kept apart.
     func save(_ defaults: UserDefaults) {
         defaults.set(values, forKey: Preference.launchOptions)
+        defaults.set(nanoCache, forKey: Preference.nanoCache)
     }
 
     var localFiles: [String] {
@@ -99,8 +136,8 @@ struct ServeSettings: Equatable {
             : ["--model", model] + componentArguments
         var arguments = ["serve"] + source + ["--port", String(port), "--offline"]
         if let chatTemplate { arguments += ["--chat-template-file", chatTemplate] }
-        for option in LaunchOption.all where option.flag != "--port" && option.applies(self) {
-            arguments += option.arguments(values[option.flag])
+        for option in LaunchOption.options(nano: usesNanoCache) where option.flag != "--port" && option.applies(self) {
+            arguments += option.arguments(self[option.flag])
         }
         // The name the API address gives other devices (`address`), which the server then accepts.
         if sharesNetwork, let localName, !LaunchOption.items(values["--allowed-host"] ?? "").contains(localName) {
@@ -172,7 +209,8 @@ struct ServeSettings: Equatable {
     /// the family's own default (`ModelFamily.standard`), which a start need not pass.
     func usable(by family: ModelFamily) -> ServeSettings {
         ServeSettings(values: values.filter { family.takes($0.key, $0.value) && family.standard($0.key) != $0.value },
-                      apiKey: apiKey, projector: projector, draft: draft, lora: lora, chatTemplate: chatTemplate)
+                      apiKey: apiKey, projector: projector, draft: draft, lora: lora, chatTemplate: chatTemplate,
+                      nanoCache: nanoCache, usesNanoCache: family.isNano)
     }
 
     /// When a selection has no record, let serve prepare it unless the family can change
@@ -187,7 +225,8 @@ struct ServeSettings: Equatable {
     /// defaults; values kept for the others stay, for a model that can use them, and the API key,
     /// which is no default's to replace.
     func defaults(for family: ModelFamily) -> ServeSettings {
-        ServeSettings(values: values.filter { !family.uses($0.key) }, apiKey: apiKey)
+        let kept = values.filter { !family.uses($0.key) || (family.isNano && LaunchOption.nanoFlags.contains($0.key)) }
+        return ServeSettings(values: kept, apiKey: apiKey, nanoCache: family.isNano ? Self.nanoDefaults : nanoCache)
     }
 
     /// Whether a model of `family` started with these options would start otherwise with `other`.
@@ -395,6 +434,8 @@ struct ModelFamily: Decodable, Equatable, Sendable {
 
     // Loop can trigger a download. Offer it only after identifying a compatible family.
     static let unknown = ModelFamily(unusable: ["--loop-adapter"])
+    static let nanoName = "NemoChonk-Nano-95B-A7B"
+    var isNano = false
 
     enum CodingKeys: String, CodingKey {
         case formerDrafts = "former_drafts"
@@ -422,6 +463,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// template renders a request that sends no effort like one of its efforts, or doesn't think.
     /// nil for any other.
     func standard(_ flag: String) -> String? {
+        if isNano, let standard = ServeSettings.nanoDefaults[flag] { return standard }
         if flag == "--activations" { return activations ?? "auto" }
         guard flag == Self.effort, let reasoning else { return nil }
         return reasoning.standard ?? (reasoning.thinks == false ? "none" : nil)
@@ -489,6 +531,29 @@ struct ModelFamily: Decodable, Equatable, Sendable {
 
 extension LaunchOption {
     static let all: [LaunchOption] = main + memory + cache + inference + network + api + requests
+
+    // The same flags serve different purposes in Nano and Qwen. In particular,
+    // Nano's RAM budget applies even when the SSD tier is off.
+    static let nanoCache: [LaunchOption] = [
+        LaunchOption(
+            flag: "--sparse-kv-memory", title: "RAM budget",
+            help: "Memory for saved prompt KV pages and recurrent states. The active conversation can use more.",
+            section: .cache,
+            kind: .choice(standard: "8 GB", choices: [("2G", "2 GB"), ("4G", "4 GB"), ("8G", "8 GB"),
+                                                       ("16G", "16 GB"), ("32G", "32 GB")],
+                          custom: size(example: "8G", positive: true))),
+        LaunchOption(
+            flag: "--max-cache-disk", title: "SSD budget",
+            help: "Space for saved Nano prompts on disk. Choose Off to use only RAM.",
+            section: .cache,
+            kind: .choice(standard: "32 GB", choices: [("0", "Off"), ("16G", "16 GB"), ("32G", "32 GB"), ("64G", "64 GB")],
+                          custom: size(example: "32G", positive: true))),
+    ] + cache.filter { $0.flag != "--max-cache-disk" }
+    static let nanoFlags = Set(nanoCache.map(\.flag))
+    private static let nanoOptions = main + memory.filter { !nanoFlags.contains($0.flag) }
+        + nanoCache + inference + network + api + requests
+
+    static func options(nano: Bool) -> [LaunchOption] { nano ? nanoOptions : all }
 
     private static let main: [LaunchOption] = [
         LaunchOption(
@@ -768,11 +833,17 @@ extension LaunchOption {
     private static let neuralEngine = Requirement("Turn on “Neural Engine for long prompts”.") { $0["--disable-ane"] != "true" }
 
     /// A size typed in, as `splash serve` takes one: bytes, or a number with K, M or G.
-    private static func size(example: String) -> Value {
+    private static func size(example: String, positive: Bool = false) -> Value {
         Value(prompt: example, message: "A size with K, M or G, such as \(example).",
               parse: { text in
                   let value = text.trimmingCharacters(in: .whitespaces).uppercased().replacing(/\s+/, with: "")
-                  return value.wholeMatch(of: /\d+(\.\d+)?[KMG]|\d+/) != nil ? value : nil
+                  guard value.wholeMatch(of: /\d+(\.\d+)?[KMG]|\d+/) != nil else { return nil }
+                  if positive {
+                      let unit = value.last.flatMap { ["K": 1024.0, "M": 1048576.0, "G": 1073741824.0][String($0)] }
+                      guard let count = Double(unit == nil ? value : String(value.dropLast())),
+                            (1..<Double(Int64.max)).contains(count * (unit ?? 1)) else { return nil }
+                  }
+                  return value
               },
               title: { $0.replacing(/([KMG])$/) { " \($0.1)B" } })
     }

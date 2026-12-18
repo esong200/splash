@@ -8,6 +8,10 @@
 
 namespace splash::model {
 
+struct NanoStateStorage;
+class SlotFile;
+struct SlotRecord;
+
 // A target with its own predictor has no external draft. Its one lane owns
 // the running recurrent state. A reusable prefix pairs immutable KV pages
 // with a copy of that state and the readout needed by the next prediction.
@@ -31,6 +35,8 @@ public:
   uint32_t imageEmbeddingEnd(const ImageSpan &image) const noexcept override;
   std::shared_ptr<StateReservation> reserveState(uint64_t id, uint32_t tokens, metal::AllocationFailure &refusal) override;
   std::shared_ptr<const CompositeState> snapshot(uint64_t id) override;
+  bool canSnapshotToDisk() const noexcept override;
+  std::unique_ptr<StateOffload> snapshotToDisk(uint64_t id, std::function<void()> completion) override;
   uint64_t idleBufferBytes(uint32_t evictedStates, bool, bool) const noexcept override;
   uint64_t releaseIdleBuffer(bool) noexcept override;
   std::optional<std::string> provideMask(uint64_t id, std::span<const uint32_t> words,
@@ -39,6 +45,10 @@ public:
                                             std::function<void()> completion) override;
 
   [[nodiscard]] ModelTelemetry telemetry() const noexcept { return telemetry_; }
+  NemoChonk &nemo() noexcept { return model_; }
+  uint64_t stateBytes() const noexcept { return model_.stateBytes(); }
+  void setStateFile(std::shared_ptr<SlotFile> file);
+  std::shared_ptr<const CompositeState> adoptState(const SlotRecord &record, uint32_t tokens);
   WeightMemory &weightMemory() noexcept { return model_.weightMemory(); }
 
   uint32_t pageCount() const noexcept override { return pages_; }
@@ -59,6 +69,7 @@ private:
   metal::AllocationAdmission admit_;
   using Buffers = std::vector<metal::MetalBuffer>;
   std::shared_ptr<Buffers> idle_ = std::make_shared<Buffers>();
+  std::shared_ptr<NanoStateStorage> storage_;
   uint64_t allocationBytes_ = 0;
   std::optional<uint64_t> active_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;

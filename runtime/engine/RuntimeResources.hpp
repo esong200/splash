@@ -15,6 +15,7 @@
 #include "model/KvHistoryStream.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/QwenState.hpp"
+#include "model/ResidentDecoder.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/SsdReaders.hpp"
 #include "engine/MemoryAudit.hpp"
@@ -74,21 +75,35 @@ struct RuntimeCacheIdentity {
                                                             std::string_view buildId, kv::Layout targetKvLayout,
                                                             model::RopeScaling ropeScaling);
 
-// The name of the directory a persistent cache tier keeps its files in:
-// what its copies hold, from the models that computed them, the KV and
-// state layouts, the target's RoPE scaling, bf16 activations and the format
-// of the cache's files. The build is not part of it; a change to what a copy holds bumps
-// the cache's format instead.
+// Namespace includes the model, KV and state layouts, RoPE scaling, activations and
+// file format. Bump the format for incompatible changes, independent of the build ID.
 [[nodiscard]] std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
                                                    const model::CompositeStateLayout &states);
 
-// A persistent cache tier's directory, and the files of its KV copies, one
-// for each component of a block (kv::Component), base first, and of its
-// states there.
+// A locked directory, one slot file per KV component and one for states.
 struct PersistentCacheFiles final {
   std::unique_ptr<CacheDirectory> directory;
   std::vector<std::shared_ptr<model::SlotFile>> kv;
   std::shared_ptr<model::SlotFile> states;
+};
+
+// Seal files before their cached copies go away. Both runtimes use the
+// same probation and shutdown protocol.
+class CacheSession final {
+public:
+  explicit CacheSession(PersistentCacheFiles &files) : persistentCache_(files) {}
+  ~CacheSession();
+  void beginServing();
+  void engineFailed() noexcept;
+  [[nodiscard]] bool close(Cache &cache);
+private:
+  void stopProbation() noexcept;
+  PersistentCacheFiles &persistentCache_;
+  // Ends a probation once it has lasted, unless the process stops first.
+  std::thread probation_;
+  std::mutex probationMutex_;
+  std::condition_variable probationWake_;
+  bool probationStopped_ = false;
 };
 
 // A start refused for want of memory, by the host's reserve or a command out of
@@ -99,10 +114,8 @@ struct PersistentCacheFiles final {
 // every category the model has must report its allocation and identity.
 void requireLoadedModel(const model::LoadedModel &loaded);
 
-// The disk quota cached KV pages and states share (--max-cache-disk):
-// automatic, the tier sized by its volume up to kAutomaticCacheDiskBytes,
-// its staging set aside only where the memory plan has room for it and its
-// files opened only where their volume has, or `bytes`, zero for no tier.
+// KV and states share this quota. Auto follows available space up to kAutomaticCacheDiskBytes
+// when staging fits. An explicit zero disables SSD caching.
 struct CacheDiskQuota final {
   bool automatic = false;
   uint64_t bytes = 0;
@@ -120,9 +133,7 @@ struct RuntimeResourcesConfig {
   uint64_t maximumMemoryBytes = 0;
   // No tier unless set.
   CacheDiskQuota cacheDisk;
-  // The tier's write budget, the most it writes a day on average
-  // (--max-cache-disk-writes, model::DiskBudget::setWriteBudget); zero for
-  // none, when every write passes.
+  // Daily write budget. Zero allows unlimited writes.
   uint64_t cacheDiskWritesPerDay = 0;
   // How far apart sparse history writes a conversation's earlier turns
   // (--cache-history-spacing, Cache::sparseHistory).
@@ -130,13 +141,9 @@ struct RuntimeResourcesConfig {
   // Where persistent caches live, one directory per persistentCacheNamespace():
   // every start removes those nobody used for two weeks. Empty for none.
   std::filesystem::path cacheRoot;
-  // The tier keeps its files under cacheRoot for the next process to take
-  // back (--persistent-cache), instead of temporary files that go with the
-  // process.
+  // Keep files under cacheRoot for reuse after restart. Otherwise use temporary files.
   bool persistentCache = false;
-  // The volume a directory lives on (volumeOf), which the automatic quota
-  // reads for each place the tier may keep its files before it opens them,
-  // and the tier at each measure for the place they opened in (DiskSpace).
+  // Probe candidate volumes before opening, then track the chosen volume with DiskSpace.
   std::function<std::optional<DiskVolume>(const std::filesystem::path &directory)> diskVolume =
       volumeOf;
   // Patches per image, from --max-image-patches: the engine admits images up
@@ -194,22 +201,26 @@ struct RuntimeResourcesConfig {
   // rounds repeat one another.
   AneFfnSetting aneFfn;
   bool flashAneIndexer = false;
-  // A relaunch's context (--relaunch-context): the context the server's
-  // first engine served, which the server passes to its relaunches. The
-  // relaunch decides the rest as that engine did, for --max-context or as
-  // an automatic start, the SSD cache's staging among it, but the room the
-  // SSD cache's volume has left bounds its plan only above this context, and
-  // where its plan spills its SSD cache opens whatever room the volume has
-  // (RuntimeResources::create); without --max-context its split takes at
-  // most the units whose plan holds this context, the GPU alone where none
-  // does (startAneFfn); and it serves this context where its plan holds it
-  // (ServingRuntime::start). Zero for none.
+  // A relaunch keeps the first engine's context when its plan fits. Recompute staging and
+  // the ANE split for that context (GPU only if needed). Available disk space limits growth
+  // above it, and a spilling plan still opens its tier. Zero means a fresh start.
   uint32_t relaunchContext = 0;
   // The process's existing pressure observer runs before resource assembly;
   // it only publishes a level. Bootstrap checks it at Metal operation
   // boundaries; after Ready the transport control handler keeps it current.
   std::function<MemoryPressure()> memoryPressure;
   std::function<bool()> cancelled;
+};
+
+// Owners precede their clients. The cache drains before the tier and
+// the session seals the directory before either is destroyed.
+struct ResidentCache final {
+  ResidentCache(const RuntimeResourcesConfig &config, model::ResidentDecoder &target, KvPool &pool);
+  PersistentCacheFiles files;
+  std::unique_ptr<DiskSpace> space;
+  std::unique_ptr<KvTier> tier;
+  std::unique_ptr<Cache> cache;
+  CacheSession session{files};
 };
 
 enum class RuntimeResourceFailure {
@@ -286,28 +297,14 @@ memoryBound(uint64_t configuredLimitBytes, uint64_t hardBudgetBytes) noexcept {
              : protocol::ShortfallBound::DeviceMemory;
 }
 
-// Owns every process-wide native resource exactly once. Members go in
-// reverse declaration order: what the engine gives back while idle -> the
-// readers of spilled KV (history stream, hot block cache) -> Neural Engine
-// split -> Cache -> KV pool -> the disk tier's space -> KV disk tier -> state
-// storage -> KV page storage -> governor -> loaded model -> SSD readers ->
-// Metal backend -> a persistent tier's directory, whose lock goes last.
-// The readers of spilled KV drain their reads before the cache and the tier
-// whose copies they read go, and those drain theirs before the SSD readers
-// stop. The tier's files, whose writes hold back for the readers' urgent
-// reads, only watch them (SsdReaders::criticalBusyProbe), so they and their
-// slots may outlive them. The KV disk tier must go before the KV page
-// storage: its IO worker reads and writes pages in place in the extents, and
-// its destructor waits for every transfer in flight. A persistent tier's
-// files are sealed first, however the process ends, so that the copies the
-// cache lets go of stay for the next process.
+// Reverse destruction order matters. Seal persistent files first and release the directory lock last.
+// Drain spilled reads before the cache, then the disk tier before page storage, since the IO workers
+// use the extents directly. Drain both before stopping SSD readers. Files may outlive their readers
+// because criticalBusyProbe only observes them.
 class RuntimeResources final {
 public:
-  // `requestedContextTokens` is the context the engine is asked to hold
-  // (--max-context), zero for the automatic context (AneFfnOutcome::context),
-  // which the Neural Engine split must leave, as it must a relaunch's
-  // (RuntimeResourcesConfig::relaunchContext). A persistent tier takes back
-  // what the last process left before create() returns.
+  // Use the requested context or auto at zero. Account for a relaunch's context when splitting
+  // work with the Neural Engine. Adopt any persisted entries before returning.
   [[nodiscard]] static std::unique_ptr<RuntimeResources>
   create(const RuntimeResourcesConfig &config, uint32_t requestedContextTokens);
 
@@ -315,19 +312,13 @@ public:
   RuntimeResources &operator=(const RuntimeResources &) = delete;
   ~RuntimeResources();
 
-  // The engine is Ready: what the start allocated under its Floor claim is
-  // in place, so the claim's scope ends and the claim closes, and a
-  // persistent tier's directory marks this process serving, on probation for
-  // its first minute (CacheDirectory::beginServing).
+  // Close the startup memory claim and begin the persistent cache's first minute of probation.
   void beginServing();
   // The engine reported its own failure: within probation, the next start
   // finds a persistent tier emptied (CacheDirectory::engineFailed).
-  void engineFailed() noexcept;
-  // At a clean stop, after the engine's flush (Engine::flushRestorePoints):
-  // the cache closes its tier (Cache::closePersistentTier), both files reach
-  // the drive and the directory records a clean end. False when they did
-  // not; true at once without a persistent tier.
-  [[nodiscard]] bool closePersistentCache();
+  void engineFailed() noexcept { session_.engineFailed(); }
+  // After flush, synchronize both files and record a clean stop. True without a persistent tier.
+  [[nodiscard]] bool closePersistentCache() { return session_.close(*cache_); }
 
   [[nodiscard]] metal::MetalBackend &backend() noexcept { return *backend_; }
   [[nodiscard]] const EngineMemoryPlan &memoryPlan() const noexcept {
@@ -406,7 +397,6 @@ private:
   // Takes back the restore points the last process left in a persistent
   // tier (Cache::adopt) and opens its files for this one.
   void adoptPersistentCache();
-  void stopProbation() noexcept;
 
   PersistentCacheFiles persistentCache_;
   std::unique_ptr<metal::MetalBackend> backend_;
@@ -446,11 +436,7 @@ private:
   bool spillAlways_ = false;
   // --verify-rows, which modelContext() passes on.
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
-  // Ends a probation once it has lasted, unless the process stops first.
-  std::thread probation_;
-  std::mutex probationMutex_;
-  std::condition_variable probationWake_;
-  bool probationStopped_ = false;
+  CacheSession session_{persistentCache_};
 };
 
 // Where the model's side of the split (aneFfnModel) times and prepares it:

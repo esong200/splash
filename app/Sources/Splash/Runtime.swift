@@ -382,6 +382,16 @@ struct Runtime: Sendable {
         return models.appending(path: ".selections/\(key)")
     }
 
+    /// Detect Nano before first preparation, also when a local model was replaced in place.
+    static func isNanoFolder(_ url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.appending(path: "tekken.json").path),
+              let params = try? Data(contentsOf: url.appending(path: "params.json"), options: .mappedIfSafe),
+              params.count <= 1_048_576,
+              let metadata = try? JSONSerialization.jsonObject(with: params) as? [String: Any]
+        else { return false }
+        return metadata["hybrid_layer_pattern"] is String && metadata["mtp"] != nil && metadata["vision_encoder"] != nil
+    }
+
     /// A different draft, projector, LoRA or text-only setting can have its own preparation under
     /// the same target path. A replaced file must not inherit the previous model's options.
     func preparedLocal(_ path: String, settings: ServeSettings) -> InstalledModel? {
@@ -403,7 +413,9 @@ struct Runtime: Sendable {
               let said = try? String(contentsOf: output, encoding: .utf8),
               let report = said.split(whereSeparator: \.isNewline).last
         else { return [:] }
-        return (try? JSONDecoder().decode([String: ModelFamily].self, from: Data(report.utf8))) ?? [:]
+        var families = (try? JSONDecoder().decode([String: ModelFamily].self, from: Data(report.utf8))) ?? [:]
+        families[ModelFamily.nanoName]?.isNano = true
+        return families
     }
 
     /// The process holding `port`'s lock, as it records itself there; nil while none holds it. The
@@ -587,14 +599,8 @@ struct InstalledModel: Identifiable, Hashable, Sendable {
         var model = InstalledModel(id: path, bytes: bytes)
         // Match the Mistral layout in install/upstream.py before the first start.
         // Avoid passing saved Qwen-only options until the engine can inspect the weights.
-        if kind.isDirectory == true,
-           FileManager.default.fileExists(atPath: url.appending(path: "tekken.json").path),
-           files.contains(where: { $0.pathExtension == "safetensors" }),
-           let params = try? Data(contentsOf: url.appending(path: "params.json"), options: .mappedIfSafe),
-           params.count <= 1_048_576,
-           let metadata = try? JSONSerialization.jsonObject(with: params) as? [String: Any],
-           metadata["hybrid_layer_pattern"] is String, metadata["mtp"] != nil, metadata["vision_encoder"] != nil {
-            model.family = "NemoChonk-Nano-95B-A7B"
+        if kind.isDirectory == true, files.contains(where: { $0.pathExtension == "safetensors" }), Runtime.isNanoFolder(url) {
+            model.family = ModelFamily.nanoName
         }
         model.gguf = files.contains {
             $0.pathExtension.lowercased() == "gguf" && !$0.lastPathComponent.localizedCaseInsensitiveContains("mmproj")

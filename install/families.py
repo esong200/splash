@@ -264,6 +264,7 @@ def option_report(engine_facts):
         unusable = {flag for flag, fact in needs.items() if not facts[fact]}
         if family.chat_format == TEKKEN:
             unusable.update(serve_options.RESIDENT_OPTIONS)
+            unusable.discard("--sparse-kv-memory")
         report[family.name] = {
             "unusable": sorted(unusable),
             "former_drafts": list(family.former_drafts),

@@ -343,7 +343,12 @@ final class Server {
     private func readLocal(_ model: String, then: @escaping (Server, InstalledModel?) -> Void) {
         watch = Task { [weak self, runtime, settings] in
             guard !Task.isCancelled else { return }
-            let prepared = await Task.detached { runtime.preparedLocal(model, settings: settings) }.value
+            let prepared = await Task.detached { () -> InstalledModel? in
+                if let record = runtime.preparedLocal(model, settings: settings) { return record }
+                // A new Nano folder already identifies its cache profile from its own metadata.
+                guard Runtime.isNanoFolder(URL(filePath: model)) else { return nil }
+                return InstalledModel(id: model, family: ModelFamily.nanoName)
+            }.value
             guard let self, !Task.isCancelled else { return }
             self.watch = nil
             then(self, prepared)
