@@ -367,30 +367,34 @@ struct Composer: View {
                 }
                 EngineSlot()
                 Spacer(minLength: 12)
-                Button {
-                    if !streaming { state.chats.webResearchEnabled.toggle() }
-                } label: {
-                    Label("Web", systemImage: "globe")
-                        .foregroundStyle(state.chats.webResearchEnabled ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-                }
-                .accessibilityLabel("Web research")
-                .accessibilityValue(state.chats.webResearchEnabled ? "On" : "Off")
-                .help("Let the model search and read public web pages. Configure a search provider with the adjacent settings button.")
-                .disabled(streaming && !held)
-                Button { if !held { webSettings = true } } label: {
-                    Image(systemName: "slider.horizontal.3")
-                }
-                .accessibilityLabel("Web research settings")
-                .help("Configure web search provider")
-                .popover(isPresented: $webSettings) {
-                    WebSearchSettings()
-                        .environment(state)
-                }
                 if state.showsContext {
                     ContextRing(usage: state.contextUsage)
                         .transition(Motion.comingAndGoing)
                 }
                 EffortMenu()
+                // Keep the Web controls beside Send so that the thinking menu coming
+                // and going cannot slide them over the model name during a switch.
+                HStack(spacing: 2) {
+                    Button {
+                        if !streaming { state.chats.webResearchEnabled.toggle() }
+                    } label: {
+                        Label("Web", systemImage: "globe")
+                            .foregroundStyle(state.chats.webResearchEnabled ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                    }
+                    .accessibilityLabel("Web research")
+                    .accessibilityValue(state.chats.webResearchEnabled ? "On" : "Off")
+                    .help("Let the model search and read public web pages. Configure a search provider with the adjacent settings button.")
+                    .disabled(streaming && !held)
+                    Button { if !held { webSettings = true } } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .accessibilityLabel("Web research settings")
+                    .help("Configure web search provider")
+                    .popover(isPresented: $webSettings) {
+                        WebSearchSettings()
+                            .environment(state)
+                    }
+                }
                 // Send turns into Stop at once, as a control's title changes, or as the composer moves
                 // with a new chat's first message: on an animation of its own, the button moved
                 // apart from the composer, ahead of it.
