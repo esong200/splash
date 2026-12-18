@@ -1301,6 +1301,7 @@ RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--state-format": None,
     "--cached-states": None,
     "--disable-ane": True,
+    "--flash-ane-indexer": None,
     "--recalibrate-ane": None,
     "--weights": None,
 }

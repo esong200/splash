@@ -211,7 +211,9 @@ def assemble(app, products, version, macos_min, *, updates=True):
     shutil.copy2(products / "Splash", contents / "MacOS/Splash")
     add_sparkle(contents / "Frameworks", products / "Sparkle.framework")
     with (contents / "Info.plist").open("wb") as stream:
-        plistlib.dump(info_plist(version, build_number(), macos_min, updates=updates), stream)
+        plistlib.dump(
+            info_plist(version, build_number(), macos_min, updates=updates), stream
+        )
     runtime = contents / "Resources/splash"
     runtime.mkdir(parents=True)
     copy_resources(products, contents / "Resources")

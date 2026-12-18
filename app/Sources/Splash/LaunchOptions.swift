@@ -90,7 +90,7 @@ struct LaunchOptions: View {
             case .memory: options.contains { $0.flag == "--expert-memory" } ? "KV cache · Experts" : "KV cache"
             case .cache: "Size · Checkpoints"
             case .inference: options.contains { $0.flag == "--loop-adapter" } ? "Loop · Precision" : "Precision · Repeatability"
-            case .network: "Port · API key"
+            case .network: "Hostnames · Web origins"
             case .api: options.contains { $0.flag == "--default-reasoning-effort" } ? "Thinking · Sampling" : "Aliases · Sampling"
             case .requests: "Queue · Timeouts"
             }

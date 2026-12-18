@@ -543,7 +543,7 @@ struct InstalledModel: Identifiable, Hashable, Sendable {
     var bytes: Int64?
     /// Whether model files on this Mac are no longer where they were added from.
     var missing = false
-    /// Its family, as its assembly record names it; nil for model files on this Mac not prepared yet.
+    /// The family from its assembly record, or an initial hint for a local Nano checkpoint.
     var family: String?
     /// The repository of its draft, as its assembly record names it: of a draft its family named
     /// before its own, an installation that a check for updates gives the family's
@@ -585,6 +585,17 @@ struct InstalledModel: Identifiable, Hashable, Sendable {
             total + Int64((try? file.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         }
         var model = InstalledModel(id: path, bytes: bytes)
+        // Match the Mistral layout in install/upstream.py before the first start.
+        // Avoid passing saved Qwen-only options until the engine can inspect the weights.
+        if kind.isDirectory == true,
+           FileManager.default.fileExists(atPath: url.appending(path: "tekken.json").path),
+           files.contains(where: { $0.pathExtension == "safetensors" }),
+           let params = try? Data(contentsOf: url.appending(path: "params.json"), options: .mappedIfSafe),
+           params.count <= 1_048_576,
+           let metadata = try? JSONSerialization.jsonObject(with: params) as? [String: Any],
+           metadata["hybrid_layer_pattern"] is String, metadata["mtp"] != nil, metadata["vision_encoder"] != nil {
+            model.family = "NemoChonk-Nano-95B-A7B"
+        }
         model.gguf = files.contains {
             $0.pathExtension.lowercased() == "gguf" && !$0.lastPathComponent.localizedCaseInsensitiveContains("mmproj")
         }

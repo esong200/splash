@@ -381,6 +381,8 @@ class ServeOptionsTests(unittest.TestCase):
         api._resident_options(args)
         command = api._native_command(args, args.model_root)
         self.assertEqual(command[3:6], ["1048576", "auto", "0"])
+        with self.assertRaisesRegex(api.OptionError, "--flash-ane-indexer"):
+            api._resident_options(api.parse_args([*SERVER_ARGS, "--flash-ane-indexer"]))
         for flag, value in (
             ("--max-concurrent-requests", "1"),
             ("--kv-format", "bf16"),

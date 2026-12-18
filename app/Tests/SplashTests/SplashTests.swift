@@ -43,6 +43,20 @@ struct CatalogTests {
         #expect(Catalog.variant(of: "/a/mlx-models/Qwen3-8B.gguf") == "mlx-models")
     }
 
+    @Test func recognizesLocalNanoBeforeTheFirstStart() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "splash-nano-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data().write(to: folder.appending(path: "tekken.json"))
+        try Data().write(to: folder.appending(path: "consolidated-00001-of-00001.safetensors"))
+        let params = folder.appending(path: "params.json")
+        try Data("{}".utf8).write(to: params)
+        #expect(InstalledModel.local(folder.path).family == nil)
+        try Data(#"{"hybrid_layer_pattern":"M*","mtp":{},"vision_encoder":{}}"#.utf8).write(to: params)
+        let model = InstalledModel.local(folder.path)
+        #expect(model.family == "NemoChonk-Nano-95B-A7B" && !model.gguf)
+    }
+
     @Test func measuresModelFilesOnThisMac() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-local-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -502,7 +516,7 @@ struct ServeSettingsTests {
         #expect(problem(failure("command_memory"))
             == "Another app is using the GPU memory this model needs, such as another Splash server. Quit it, then start again.")
         #expect(problem(failure("port"))
-            == "Port 8000 is in use by another app. Quit that app, or choose another port in Launch Options › Advanced › Network and Access.")
+            == "Port 8000 is in use by another app. Quit that app, or choose another port in Local Network.")
         #expect(problem(failure("upgrade"))
             == "Splash is being updated. Wait for the update to finish, then start it again.")
         #expect(problem(failure("install", message: "a/b is not installed"))
@@ -1456,7 +1470,7 @@ struct ServerTests {
         let starting = try JSONDecoder().decode(ServeRecord.self, from: Data(#"{"pid":4242,"phase":"starting"}"#.utf8))
         // Refused the port's lock, which another server holds, with its record.
         #expect(problem(starting, pid: 4243, holder: 4242)
-            == "Another Splash server is using port 8000. Stop it, or choose another port in Launch Options › Advanced › Network and Access.")
+            == "Another Splash server is using port 8000. Stop it, or choose another port in Local Network.")
         // Its own lock, which an engine it started may hold a moment longer.
         #expect(problem(nil, pid: 4242, holder: 4242) == unknown)
     }

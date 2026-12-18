@@ -133,8 +133,8 @@ private struct ServerSections: View {
                 if let model = state.installed.first(where: { $0.id == state.selection }), model.local && model.gguf {
                     VisionProjector(model: model)
                 }
-                NetworkHosting()
                 LaunchOptions(advanced: advanced, expanded: advanced ? Set(LaunchOption.Section.allCases) : [])
+                NetworkHosting()
             }
             GroupedSection {
                 ForEach(available, id: \.id) { variant in
@@ -188,14 +188,14 @@ private struct ServerSections: View {
         .padding(.leading, -6)
     }
 
-    /// Asks for model files on this Mac: a GGUF file, or the folder of an MLX or GGUF model.
+    /// Asks for model files on this Mac: a GGUF file, or a folder containing an MLX, GGUF or Mistral Nano checkpoint.
     private func addLocal() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowedContentTypes = [.folder] + (UTType(filenameExtension: "gguf").map { [$0] } ?? [])
         panel.prompt = "Add"
-        panel.message = "Choose a GGUF file, or the folder of an MLX or GGUF model."
+        panel.message = "Choose a GGUF file, or a folder containing an MLX, GGUF or Mistral Nano checkpoint."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         state.addLocal(url)
     }

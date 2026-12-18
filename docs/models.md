@@ -116,13 +116,31 @@ deleting it in the app removes every installation of the model.
 
 Use the [original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 or point `--model-dir` at a local copy. The directory needs `params.json`,
-`tekken.json` and all four `consolidated-*.safetensors` shards. The same
+`tekken.json` and the complete set of `consolidated-*.safetensors` shards.
+The original has four shards. A repacked checkpoint can have more. The
 shards contain the vision encoder and the predictor.
 
 ```sh
 ./splash serve --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --model-dir "$MODEL_DIR" --offline --max-context 1048576
 ```
+
+For a prepared local OpenUncensored checkpoint, set `MODEL_DIR` to the
+folder containing those files. The model ID identifies the API endpoint.
+The checkpoint directory determines which weights run.
+
+```sh
+./splash serve --model OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored \
+  --model-dir "$MODEL_DIR" --offline --host 127.0.0.1 --port 18133 \
+  --max-context 1048576
+```
+
+In the Mac app, open **Server → Add Model from This Mac…** and select
+that same folder. Leave **Text only** off and external draft, projector,
+and adapter selections empty. Click **Start**. Use the model ID and
+address shown under **Local Network** for API clients. Run one copy at
+a time. To check image decoding against the server above, run
+`.venv/bin/python dev/tools/nano_vision.py --port 18133 --tasks ui --tokens 256 --expect-image-mtp on --out build/nano-ui.jsonl`.
 
 The Metal engine keeps the weights and KV in unified memory. At full
 context the startup reservation is about 67 GiB, plus the memory macOS and

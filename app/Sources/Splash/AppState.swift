@@ -741,7 +741,7 @@ final class AppState {
             let (found, cached) = await Task.detached {
                 let models = runtime.installedModels() + paths.map { path in
                     var local = InstalledModel.local(path)
-                    var settings = ServeSettings(projector: files[path]?.projector, draft: files[path]?.draft, lora: files[path]?.lora)
+                    var settings = ServeSettings(projector: files[path]?.enabledProjector, draft: files[path]?.draft, lora: files[path]?.lora)
                     settings["--language-only"] = textOnly
                     if !local.missing, let prepared = runtime.preparedLocal(path, settings: settings) {
                         local.family = prepared.family
@@ -810,6 +810,7 @@ final class AppState {
         var lora: String?
         var chatTemplate: String?
         var projectorDisabled = false
+        nonisolated var enabledProjector: String? { projectorDisabled ? nil : projector }
     }
 
     var modelFiles: [String: ModelFiles] = [:] {
@@ -883,7 +884,7 @@ final class AppState {
     private func requestedSettings(for model: String) -> ServeSettings {
         var settings = options
         let files = modelFiles[model]
-        if model.hasPrefix("/") { settings.projector = files?.projectorDisabled == true ? nil : files?.projector }
+        if model.hasPrefix("/") { settings.projector = files?.enabledProjector }
         settings.draft = files?.draft
         settings.lora = files?.lora
         settings.chatTemplate = files?.chatTemplate

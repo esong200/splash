@@ -365,8 +365,10 @@ struct Composer: View {
                         .accessibilityLabel("Attach Images or PDFs")
                         .transition(Motion.comingAndGoing)
                 }
+                EngineSlot()
+                Spacer(minLength: 12)
                 Button {
-                    state.chats.webResearchEnabled.toggle()
+                    if !streaming { state.chats.webResearchEnabled.toggle() }
                 } label: {
                     Label("Web", systemImage: "globe")
                         .foregroundStyle(state.chats.webResearchEnabled ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
@@ -374,8 +376,8 @@ struct Composer: View {
                 .accessibilityLabel("Web research")
                 .accessibilityValue(state.chats.webResearchEnabled ? "On" : "Off")
                 .help("Let the model search and read public web pages. Configure a search provider with the adjacent settings button.")
-                .disabled(streaming)
-                Button { webSettings = true } label: {
+                .disabled(streaming && !held)
+                Button { if !held { webSettings = true } } label: {
                     Image(systemName: "slider.horizontal.3")
                 }
                 .accessibilityLabel("Web research settings")
@@ -384,8 +386,6 @@ struct Composer: View {
                     WebSearchSettings()
                         .environment(state)
                 }
-                EngineSlot()
-                Spacer(minLength: 12)
                 if state.showsContext {
                     ContextRing(usage: state.contextUsage)
                         .transition(Motion.comingAndGoing)

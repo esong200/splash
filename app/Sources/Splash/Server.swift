@@ -517,7 +517,7 @@ final class Server {
             return problem(failure, port: port, autoWeights: autoWeights)
         }
         if let holder, holder != pid {
-            return "Another Splash server is using port \(port). Stop it, or choose another port in Launch Options › Advanced › Network and Access."
+            return "Another Splash server is using port \(port). Stop it, or choose another port in Local Network."
         }
         return "It stopped unexpectedly. The log has the details."
     }
@@ -550,7 +550,7 @@ final class Server {
 
     /// That another app holds `port`.
     nonisolated static func portTaken(_ port: Int) -> String {
-        "Port \(port) is in use by another app. Quit that app, or choose another port in Launch Options › Advanced › Network and Access."
+        "Port \(port) is in use by another app. Quit that app, or choose another port in Local Network."
     }
 
     /// A failure on `port` in the words of the launch options: the model, with its reserves,
