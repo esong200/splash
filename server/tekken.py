@@ -5,8 +5,17 @@ from pathlib import Path
 
 import numpy as np
 from llguidance.tiktoken import lltokenizer_from_encoding
-from mistral_common.exceptions import MistralCommonException
+from mistral_common.exceptions import (
+    InvalidAssistantMessageException,
+    InvalidFunctionCallException,
+    InvalidMessageStructureException,
+    InvalidToolException,
+    InvalidToolMessageException,
+    MistralCommonException,
+)
+from mistral_common.protocol.instruct.normalize import get_normalizer
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
+from mistral_common.protocol.instruct.validator import MistralRequestValidatorV15
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
 from mistral_common.tokens.tokenizers.image import ImageEncoding
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
@@ -18,12 +27,77 @@ from .chat_format import TEKKEN
 from .chat_messages import image_urls
 from .errors import APIError, remaining_request_time
 from .frontend import RenderedPrompt, _head_tokens
+from .tool_schema import is_tag_name
 
 
 def _placeholder(_chunk):
     # Splash has validated the data URL. Keep the pixels in its image cache
     # until the engine requests them, just as for Jinja prompts.
     return ImageEncoding(tokens=[10], image=np.empty(0))
+
+
+class _SplashValidator(MistralRequestValidatorV15):
+    """Keep v15's message and call ID checks, using Splash's tool contract."""
+
+    @staticmethod
+    def _check_name(name):
+        if not is_tag_name(name) or "[" in name or "]" in name:
+            raise InvalidToolException("Unsupported function name")
+
+    def _validate_function(self, function):
+        # normalize_tools already validates strict schemas. Other schemas
+        # describe a tool to the model and may contain editor-specific regexes
+        # or newer JSON Schema keywords that Draft 7 does not understand.
+        self._check_name(function.name)
+
+    def _validate_function_call(self, function_call):
+        # Long and namespaced names must match the declaration verbatim.
+        self._check_name(function_call.name)
+
+
+def _agent_history(messages):
+    """Keep text reminders after the tool results they interrupt.
+
+    Only move plain text within one complete call batch. Images stay in their
+    original order, and missing or mismatched results still reach validation.
+    """
+    history = []
+    pending = set()
+    for item in messages:
+        role = item["role"]
+        # Failed and thinking-only turns have no visible assistant payload.
+        if (
+            role == "assistant"
+            and not item.get("tool_calls")
+            and not item["content"].strip()
+        ):
+            continue
+        history.append(item)
+        if role == "assistant" and item.get("tool_calls"):
+            pending = {call["id"] for call in item["tool_calls"]}
+            batch_start = len(history)
+        elif pending and role == "tool" and item.get("tool_call_id") in pending:
+            pending.remove(item["tool_call_id"])
+            if not pending:
+                history[batch_start:] = sorted(
+                    history[batch_start:], key=lambda part: part["role"] != "tool"
+                )
+        elif role != "user" or not isinstance(item["content"], str):
+            pending.clear()
+    return history
+
+
+def _conversation_error(error):
+    # Validation exceptions can contain request text, tool results and keys.
+    if isinstance(error, InvalidMessageStructureException):
+        return "Invalid Mistral message order or unmatched tool results"
+    if isinstance(error, (InvalidFunctionCallException, InvalidToolMessageException)):
+        return "Invalid Mistral tool call or result ID"
+    if isinstance(error, InvalidToolException):
+        return "Invalid Mistral tool definition"
+    if isinstance(error, InvalidAssistantMessageException):
+        return "Invalid Mistral assistant message"
+    return f"Invalid Mistral conversation ({type(error).__name__})"
 
 
 class Tekken:
@@ -41,14 +115,19 @@ class Tekken:
     reasoning = {"thinks": False, "default": None, "efforts": ["low", "high", "max"]}
 
     def __init__(self, path: Path):
-        self.mistral = MistralTokenizer.from_file(path)
-        tok = self.mistral.instruct_tokenizer.tokenizer
+        mistral = MistralTokenizer.from_file(path)
+        tok = mistral.instruct_tokenizer.tokenizer
         if (
             not isinstance(tok, Tekkenizer)
             or tok.version != "v15"
             or tok.num_special_tokens != 1000
         ):
             raise ValueError("expected Tekken v15 with 1000 special tokens")
+        self.mistral = MistralTokenizer(
+            mistral.instruct_tokenizer,
+            _SplashValidator(mode=mistral.mode),
+            get_normalizer(tok.version, tok.model_settings_builder),
+        )
         self.mistral.instruct_tokenizer.image_encoder = _placeholder
         self.tok = tok
         self.eos_token_id = tok.eos_id
@@ -139,7 +218,9 @@ class Tekken:
                     calls = []
                     for call in item["tool_calls"]:
                         if not call.get("id") or call["id"] == "null":
-                            raise ValueError("tool calls require an id")
+                            raise InvalidFunctionCallException(
+                                "tool calls require an id"
+                            )
                         function = dict(call["function"])
                         if isinstance(function["arguments"], dict):
                             function["arguments"] = json.dumps(
@@ -148,13 +229,14 @@ class Tekken:
                         calls.append({**call, "function": function})
                     message["tool_calls"] = calls
                 messages.append(message)
+            messages = _agent_history(messages)
             request = ChatCompletionRequest.from_openai(
                 messages, tools=prompt.tools or None, reasoning_effort=level
             )
             tokens = self.mistral.encode_chat_completion(request).tokens
         except (MistralCommonException, ValueError, TypeError) as error:
             raise APIError(
-                400, "Invalid Mistral conversation", "invalid_messages"
+                400, _conversation_error(error), "invalid_messages"
             ) from error
         suffix = []
         if add_generation_prompt:

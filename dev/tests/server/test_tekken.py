@@ -141,6 +141,83 @@ class TekkenTest(unittest.TestCase):
             consumed = matcher.consume_tokens(tokens)
             self.assertEqual(consumed and matcher.is_accepting(), valid)
 
+    def test_agent_retry_omits_empty_assistant_placeholders(self):
+        system = dict(role="system", content="Help with the editor.")
+        user = dict(role="user", content="Look at the selected file.")
+        retry = dict(role="user", content="Retry")
+        baseline = self.prepare([system, user, retry], reasoning_effort="low")
+        for empty in (None, "", "  "):
+            with self.subTest(empty=empty):
+                placeholder = dict(
+                    role="assistant", content=empty, reasoning_content="hidden"
+                )
+                body = [system, user, placeholder, retry]
+                job = self.prepare(body, reasoning_effort="low")
+                self.assertEqual(list(job.prompt_tokens), list(baseline.prompt_tokens))
+
+    def test_agent_tool_metadata_and_history_preserve_names_and_arguments(self):
+        name = "mcp_editor." + "workspace_" * 6 + "read_file"
+        # The editor can supply a JavaScript regexp that Draft 7's Python
+        # validator rejects. A non-strict schema is descriptive in Splash.
+        schema = dict(
+            type="object",
+            properties={"path": dict(type="string", pattern=r"(?<folder>\w+)/")},
+        )
+        tool = dict(type="function", function=dict(name=name, parameters=schema))
+        call = dict(
+            type="function",
+            id="call_vscode_01",
+            function=dict(name=name, arguments='{"path":"app/main.py"}'),
+        )
+        messages = [
+            dict(role="system", content="You are an editor agent."),
+            dict(role="user", content="Read the file."),
+            dict(role="assistant", content=None, tool_calls=[call]),
+            dict(role="tool", content="file contents", tool_call_id=call["id"]),
+        ]
+        for n in ("read_file", name):
+            with self.subTest(name=n):
+                tool["function"]["name"] = call["function"]["name"] = n
+                job = self.prepare(messages, tools=[tool], reasoning_effort="low")
+                text = self.tokenizer.decode(list(job.prompt_tokens))
+                self.assertIn("[TOOL_CALLS]" + n + "[ARGS]", text)
+                self.assertIn("app/main.py", text)
+                self.assertIn("file contents", text)
+                self.assertEqual(text.count(n), 2)
+                self.assertEqual(job.prompt_tokens[-1], 34)
+
+    def test_agent_tool_results_stay_paired_across_text_reminders(self):
+        call = dict(
+            type="function", id="call_1", function=dict(name="lookup", arguments="{}")
+        )
+        user = dict(role="user", content="Look up the label.")
+        assistant = dict(role="assistant", content=None, tool_calls=[call])
+        reminder = dict(role="user", content="Use the editor settings.")
+        result = dict(role="tool", content="result", tool_call_id="call_1")
+        job = self.prepare([user, assistant, reminder, result])
+        expected = self.prepare([user, assistant, result, reminder])
+        self.assertEqual(list(job.prompt_tokens), list(expected.prompt_tokens))
+        for other in ("missing", "", None):
+            with self.subTest(other=other), self.assertRaises(APIError):
+                self.prepare(
+                    [user, assistant, reminder, dict(result, tool_call_id=other)]
+                )
+
+    def test_malformed_tool_history_stays_private(self):
+        first = dict(role="user", content="private text")
+        with self.assertRaises(APIError) as caught:
+            self.prepare(
+                [
+                    first,
+                    dict(
+                        role="tool", content="private result", tool_call_id="private_id"
+                    ),
+                ]
+            )
+        self.assertEqual(caught.exception.code, "invalid_messages")
+        self.assertNotIn("private", caught.exception.message)
+        self.assertIn("order", caught.exception.message)
+
     def test_tool_history_requires_an_id(self):
         call = dict(
             type="function", function=dict(name="weather", arguments={"city": "Paris"})
