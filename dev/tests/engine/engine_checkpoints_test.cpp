@@ -878,6 +878,37 @@ void testRollingHandleCannotRetirePromotedState() {
           "old rolling handle deleted a state promoted by another request");
 }
 
+// A single prefill would pass both the shared head and replay point. A
+// target that can copy only its final recurrent state needs two cuts.
+void testStateCaptureAtCommandEnd() {
+  test::EngineHarness h({.shape = [](Executor &model) {
+    model.lanes = 1;
+    model.captureAtCommandEnd = true;
+  }});
+  const auto turn = [&](uint64_t id, std::vector<uint32_t> prompt) {
+    auto request = h.request(id, std::move(prompt));
+    request.headTokens = 70;
+    request.generationPromptTokens = 7;
+    h.engine.submit(std::move(request));
+    h.runUntilIdle();
+  };
+  std::vector<uint32_t> prompt(167, 9);
+  turn(1, prompt);
+  require(capturedStates(h.model, 1) == std::vector<std::pair<uint32_t, uint64_t>>{{64, 64}, {160, 160}} &&
+              h.model.prefillChunks.at(1) == 3 && h.engine.snapshot().captureCuts == 2,
+          "a recurrent state was not captured at the end of its own command");
+
+  prompt.resize(199, 10);
+  turn(2, prompt);
+  require(h.events.starts.back() == 160 && h.model.prefillRows == 167 + 39,
+          "the continuation did not reuse the replay point");
+  std::fill(prompt.begin() + 70, prompt.end(), 11);
+  turn(3, prompt);
+  require(h.events.starts.back() == 64 && h.model.prefillRows == 167 + 39 + 135 &&
+              h.events.completedCount == 3 && h.events.failedCount == 0,
+          "a branch sharing only the head did not resume at its last whole page");
+}
+
 // With room for it, the next checkpoint takes buffers of its own before its
 // command, beside the lane's checkpoint, and its command captures it; the
 // lane's checkpoint retires once the next one is published.
@@ -1673,6 +1704,7 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testPinnedPredecessorReleasedDuringTheCommand", testPinnedPredecessorReleasedDuringTheCommand},
       {"testFailedReplacementContinuesWithoutRecoveryPoint", testFailedReplacementContinuesWithoutRecoveryPoint},
       {"testRollingHandleCannotRetirePromotedState", testRollingHandleCannotRetirePromotedState},
+      {"testStateCaptureAtCommandEnd", testStateCaptureAtCommandEnd},
       {"testCheckpointRetiresOnceItsSuccessorIsPublished", testCheckpointRetiresOnceItsSuccessorIsPublished},
       {"testInterruptedCommandKeepsTheLanesCheckpoint", testInterruptedCommandKeepsTheLanesCheckpoint},
       {"testRefusedStateTakesTheCheckpointAfterItsCommand", testRefusedStateTakesTheCheckpointAfterItsCommand},

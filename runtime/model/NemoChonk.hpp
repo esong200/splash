@@ -36,7 +36,13 @@ public:
   WeightMemory &weightMemory() noexcept;
   uint64_t visionArenaBytes() const noexcept;
   void reset(bool predict = false);
-  void prepareImages(const ModelRequest &request);
+  // A checkpoint complements the paged KV held by the engine. Save only
+  // after completion and commit. Restore after reset, before appending the
+  // remaining prompt token(s) that will produce the next logits.
+  [[nodiscard]] uint64_t stateBytes() const noexcept;
+  void saveState(std::span<uint8_t> destination) const;
+  void restoreState(std::span<const uint8_t> source, uint32_t tokens);
+  uint32_t prepareImages(const ModelRequest &request);
   void dropImages();
   using DraftOptions = NemoDraftOptions;
   [[nodiscard]] metal::CommandTicket submit(std::span<const uint32_t> tokens, bool last,
@@ -54,6 +60,10 @@ public:
     // even for a target that uses only its first row.
     return (context + SPLASH_SPECULATIVE_SCRATCH_TOKENS + kv::kPageTokens - 1) / kv::kPageTokens;
   }
+  // The page pool owns the lifetime of this single extent. It may give
+  // back the store only after all references to its pages are gone.
+  metal::AllocationResult acquireHistory(const metal::AllocationAdmission &admit);
+  void releaseHistory();
   void copyPage(uint32_t from, uint32_t to);
   void clearPage(uint32_t page);
   [[nodiscard]] std::span<const float> append(std::span<const uint32_t> tokens);

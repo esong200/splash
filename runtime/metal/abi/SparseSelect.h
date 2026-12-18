@@ -9,7 +9,8 @@
 #include "metal/abi/ExecutionGeometry.h"
 
 #ifdef __METAL_VERSION__
-inline uint sparse_address(device const uint *pages, uint position) {
+inline uint sparse_address(device const uint *pages, uint position, uint page_offset) {
+  position += page_offset;
   constexpr uint size = SPLASH_TARGET_KV_BLOCK_TOKENS;
   return pages[position / size] * size + position % size;
 }
@@ -41,4 +42,5 @@ struct SparseRows {
   uint32_t rows;
   uint32_t score_stride;
   uint32_t splits;
+  uint32_t page_offset; // physical token displacement, zero for target, one for MTP
 };

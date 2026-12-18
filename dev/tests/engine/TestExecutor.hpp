@@ -608,7 +608,8 @@ public:
             .lanesPastChunk = 1,
             .lanes = lanes,
             .indexPageLanes = 1,
-            .streamsWeights = streamedExperts};
+            .streamsWeights = streamedExperts,
+            .captureAtCommandEnd = captureAtCommandEnd};
   }
   bool capturesInDecode() const noexcept override { return decodeStateCaptures; }
   bool lendPrefill = false;
@@ -1050,6 +1051,7 @@ public:
   uint32_t passes = 1;
   // Whether its experts stream (CommandLimits::streamsWeights).
   bool streamedExperts = false;
+  bool captureAtCommandEnd = false;
   // The tokens a decode step emits.
   uint32_t decodeTokens = 1;
   // The masks the model took.

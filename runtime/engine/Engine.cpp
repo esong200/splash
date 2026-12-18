@@ -1051,6 +1051,8 @@ uint32_t Engine::awaitedBoundary(const Request &producer, uint32_t end) const {
   if (producer.stateBoundaryCursor == producer.stateBoundaries.size() ||
       producer.stateBoundaries[producer.stateBoundaryCursor].tokens > end)
     return end;
+  if (model_.commandLimits().captureAtCommandEnd)
+    return producer.stateBoundaries[producer.stateBoundaryCursor].tokens;
   uint32_t awaited = end;
   for (const auto &[id, waiter] : requests_) {
     // An unstarted request of the producer's priority starts once the states
@@ -2333,7 +2335,7 @@ bool Engine::awaitsPixels(Request &active, uint32_t restoredTokens) {
   std::vector<uint32_t> spans;
   for (uint32_t index = 0; index < active.request.images.size(); ++index) {
     const ImageSpan &span = active.request.images[index];
-    if (span.pixelsOmitted && span.end() > restoredTokens)
+    if (span.pixelsOmitted && model_.imageEmbeddingEnd(span) > restoredTokens)
       spans.push_back(index);
   }
   if (spans.empty())

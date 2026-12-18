@@ -997,6 +997,9 @@ public:
   // `refusal` to the cause; the caller may release a cached state and retry.
   [[nodiscard]] virtual std::shared_ptr<StateReservation>
   reserveState(uint64_t requestId, uint32_t tokens, metal::AllocationFailure &refusal) = 0;
+  // First position past all visual embeddings, including any separators
+  // within the image. A shorter restored prefix still needs its pixels.
+  [[nodiscard]] virtual uint32_t imageEmbeddingEnd(const ImageSpan &image) const noexcept { return image.end(); }
   // Whether a decode cycle captures the state of the page its retained rows
   // reach (ModelBatchItem::stateCaptures), which keeps its lanes' draft
   // context windows current for those states to take.

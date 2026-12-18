@@ -336,7 +336,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
     MemoryGovernor::Scope start(governor, claim);
     const auto bytes = ResidentModel::requiredBytes(context);
     const auto result = admit(bytes, [&] {
-      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches);
+      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches, admit);
     });
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
@@ -345,7 +345,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   governor.ledger().close(claim);
   KvPool pool(*target, target->pageCount());
   Cache cache(pool, nullptr, {});
-  core.prefillCheckpointTokens = 0;
+  // Also retain a rolling recovery point during long or cancelled prefills.
+  core.prefillCheckpointTokens = 32768;
   core.vocabularySize = ResidentModel::vocabulary;
   core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000};
   connectToGovernor(core, governor);

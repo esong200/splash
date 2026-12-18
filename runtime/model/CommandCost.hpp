@@ -49,6 +49,9 @@ struct CommandLimits final {
   // whose reach is bounded saturates below it. Passes do not lower a layer's pairs, as a pass does not split a layer
   // and the GPU's wait limit binds each layer; fewer rows do. A planning bound; the runtime does not refuse it.
   uint64_t attentionPairs = std::numeric_limits<uint64_t>::max();
+  // A model that can only copy the final recurrent state needs a command
+  // break at each planned capture, even without a waiting sibling.
+  bool captureAtCommandEnd = false;
   bool operator==(const CommandLimits &) const = default;
 };
 

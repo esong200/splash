@@ -9,15 +9,16 @@
 namespace splash::model {
 
 // A target with its own predictor has no external draft. Its one lane owns
-// the recurrent state. After preemption the engine replays the committed
-// tokens, so no page alone is a reusable prompt.
+// the running recurrent state. A reusable prefix pairs immutable KV pages
+// with a copy of that state and the readout needed by the next prediction.
 class ResidentDecoder final : public Model, public kv::ExtentStorage {
 public:
   static constexpr uint32_t maximumContext = NemoChonk::maximumContext;
   static constexpr uint32_t vocabulary = NemoChonk::vocabulary;
   static constexpr uint32_t imagePatchPixels = NemoChonk::imagePatchPixels;
   static uint64_t requiredBytes(uint32_t context);
-  ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t imagePatches);
+  ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
+                  uint32_t imagePatches, metal::AllocationAdmission admit);
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;
@@ -27,9 +28,11 @@ public:
   std::unique_ptr<StateRestore> beginRestore(uint64_t, uint32_t, std::shared_ptr<const CompositeState>,
                                             bool, std::function<void()>) override;
   void setDraftContextPlan(uint64_t, DraftContextPlan) override {}
-  std::shared_ptr<StateReservation> reserveState(uint64_t, uint32_t, metal::AllocationFailure &) override { return {}; }
-  std::shared_ptr<const CompositeState> snapshot(uint64_t) override { return {}; }
-  uint64_t releaseIdleBuffer(bool) noexcept override { return 0; }
+  uint32_t imageEmbeddingEnd(const ImageSpan &image) const noexcept override;
+  std::shared_ptr<StateReservation> reserveState(uint64_t id, uint32_t tokens, metal::AllocationFailure &refusal) override;
+  std::shared_ptr<const CompositeState> snapshot(uint64_t id) override;
+  uint64_t idleBufferBytes(uint32_t evictedStates, bool, bool) const noexcept override;
+  uint64_t releaseIdleBuffer(bool) noexcept override;
   std::optional<std::string> provideMask(uint64_t id, std::span<const uint32_t> words,
                                          std::span<const uint32_t> forced) override;
   std::unique_ptr<ModelBatchTicket> submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
@@ -52,6 +55,11 @@ private:
   uint32_t pages_;
   bool allocated_ = false;
   NemoChonk model_;
+  metal::MetalBackend &backend_;
+  metal::AllocationAdmission admit_;
+  using Buffers = std::vector<metal::MetalBuffer>;
+  std::shared_ptr<Buffers> idle_ = std::make_shared<Buffers>();
+  uint64_t allocationBytes_ = 0;
   std::optional<uint64_t> active_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
 };

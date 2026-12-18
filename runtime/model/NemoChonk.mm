@@ -389,6 +389,8 @@ struct NemoChonk::Impl final {
   uint32_t tail = 0, logitRow = 0, pending = 0;
   static constexpr uint32_t verifyRows = 1 + predictionDepth;
   static constexpr uint32_t rowBytes = WIDE_WIDTH * 2;
+  using StateHeader = std::array<uint32_t, 2>; // token count, predictor present
+  uint64_t checkpointBytes = sizeof(StateHeader) + rowBytes;
   std::vector<ops::DeltaProductState> states;
   std::vector<ops::SparseHistory> history;
 
@@ -416,33 +418,49 @@ struct NemoChonk::Impl final {
         s.memory = shared(backend, verifyRows * ops::DeltaProduct::stateBytes, "delta memory");
       }
     }
+    forEachCarry([&](const uint8_t *, uint64_t bytes) { checkpointBytes += bytes; });
+    history = allocateHistory();
+    reset();
+  }
+
+  std::vector<ops::SparseHistory> allocateHistory() {
+    // Construct off to the side so a failed allocation leaves no partial extent.
+    std::vector<ops::SparseHistory> buffers;
     const uint64_t positions = uint64_t{pageCount(context)} * kv::kPageTokens;
-    // Idle release gives the KV back with the weights. Every visible row
-    // is overwritten by the next request before it is read.
-    auto cache = [&](const char *name, uint64_t size) {
-      return storage.loadBuffer(name, size, [](std::span<uint8_t>, const MetalBuffer &) {});
-    };
+    // Prefix checkpoints reference these pages even after an idle weight
+    // release. Their lifetime follows the engine's page pool, not storage.
+    auto cache = [&](const char *name, uint64_t size) { return shared(backend, size, name); };
     const size_t targetSparse = static_cast<size_t>(std::ranges::count(kLayers, '*'));
     for (size_t i = 0; i < targetSparse; ++i)
-      history.push_back({cache("sparse keys", positions * SPARSE_MQA_WIDTH),
+      buffers.push_back({cache("sparse keys", positions * SPARSE_MQA_WIDTH),
                          cache("sparse key scales", positions * (SPARSE_MQA_WIDTH / 128u)),
                          cache("sparse values", positions * SPARSE_MQA_WIDTH),
                          cache("sparse value scales", positions * (SPARSE_MQA_WIDTH / 128u)),
                          cache("index keys", positions * SPARSE_INDEX_WIDTH),
                          cache("index scales", positions)});
-    history.push_back({cache("predictor keys", positions * SPARSE_MQA_WIDTH * 2), {},
+    buffers.push_back({cache("predictor keys", positions * SPARSE_MQA_WIDTH * 2), {},
                        cache("predictor values", positions * SPARSE_MQA_WIDTH * 2), {},
                        cache("predictor index", positions * SPARSE_INDEX_WIDTH),
                        cache("predictor index scales", positions)});
-    reset();
+    return buffers;
+  }
+
+  // Only the selected verification slot is live. The others can contain
+  // rejected proposals and are overwritten by the next verification.
+  void forEachCarry(auto visit) const {
+    for (const auto &state : states) {
+      auto part = [&](const MetalBuffer &buffer) {
+        const auto bytes = buffer.sizeBytes() / verifyRows;
+        visit(static_cast<uint8_t *>(buffer.contents()) + state.slot * bytes, bytes);
+      };
+      for (const auto &h : state.history) part(h);
+      part(state.memory);
+    }
   }
 
   void reset() {
-    for (auto &s : states) {
-      for (const auto &h : s.history) std::memset(h.contents(), 0, h.sizeBytes());
-      std::memset(s.memory.contents(), 0, s.memory.sizeBytes());
-      s.slot = 0;
-    }
+    for (auto &s : states) s.slot = 0;
+    forEachCarry([](uint8_t *data, uint64_t bytes) { std::memset(data, 0, bytes); });
     used = tail = logitRow = pending = 0;
   }
 
@@ -552,18 +570,76 @@ void NemoChonk::reset(bool predict) {
   impl_->predict = predict;
 }
 
+uint64_t NemoChonk::stateBytes() const noexcept { return impl_->checkpointBytes; }
+
+void NemoChonk::saveState(std::span<uint8_t> destination) const {
+  const auto &model = *impl_;
+  if (model.pending || !model.used || destination.size() != stateBytes())
+    throw std::invalid_argument("invalid Nano checkpoint");
+  const Impl::StateHeader header{model.used, model.predict};
+  std::memcpy(destination.data(), header.data(), sizeof(header));
+  destination = destination.subspan(sizeof(header));
+  model.forEachCarry([&](const uint8_t *data, uint64_t bytes) {
+    std::memcpy(destination.data(), data, bytes);
+    destination = destination.subspan(bytes);
+  });
+  // The predictor pairs the final target readout with the first suffix
+  // token. A target-only intermediate chunk need not have a readout.
+  if (model.predict)
+    std::memcpy(destination.data(), static_cast<const uint8_t *>(model.readout.contents()) + model.tail * Impl::rowBytes,
+                Impl::rowBytes);
+  else
+    std::memset(destination.data(), 0, Impl::rowBytes);
+}
+
+void NemoChonk::restoreState(std::span<const uint8_t> source, uint32_t tokens) {
+  auto &model = *impl_;
+  if (model.pending || model.used || !tokens || tokens > model.context || source.size() != stateBytes())
+    throw std::invalid_argument("invalid Nano restore");
+  Impl::StateHeader header;
+  std::memcpy(header.data(), source.data(), sizeof(header));
+  if (header[0] != tokens || (model.predict && !header[1]))
+    throw std::invalid_argument("incompatible Nano checkpoint");
+  source = source.subspan(sizeof(header));
+  model.forEachCarry([&](uint8_t *data, uint64_t bytes) {
+    std::memcpy(data, source.data(), bytes);
+    source = source.subspan(bytes);
+  });
+  // reset() selected slot zero in every layer. Keep row zero free for
+  // forward() to stage the preceding target readout.
+  model.used = tokens;
+  model.tail = 1;
+  std::memcpy(static_cast<uint8_t *>(model.readout.contents()) + Impl::rowBytes, source.data(), Impl::rowBytes);
+}
+
 void NemoChonk::dropImages() { impl_->images.clear(); }
 
-void NemoChonk::prepareImages(const ModelRequest &request) {
+uint32_t NemoChonk::prepareImages(const ModelRequest &request) {
   auto &model = *impl_;
   auto &backend = model.backend;
   auto pixels = request.imagePixels;
+  uint32_t encoded = 0;
   for (const auto &image : request.images) {
-    const auto bytes = image.pixelBytes(imagePatchPixels);
+    const auto bytes = image.carriedPixelBytes(imagePatchPixels);
     const auto width = image.gridWidth / 2, height = image.gridHeight / 2;
-    if (!model.encoder || image.pixelsOmitted || pixels.size() < bytes ||
-        uint64_t{image.offset} + image.tokens + height > request.prompt.size())
+    // Pixtral inserts a separator after each row. Include the interior
+    // separators when checking whether all visual embeddings are cached.
+    const uint64_t end = uint64_t{image.offset} + image.tokens + height;
+    if (!model.encoder || pixels.size() < bytes || end > request.prompt.size())
       throw std::invalid_argument("invalid Pixtral image span");
+    for (uint32_t y = 0; y < height; ++y) {
+      const auto start = image.offset + y * (width + 1);
+      const auto row = request.prompt.subspan(start, width);
+      if (!std::ranges::all_of(row, [](uint32_t id) { return id == 10; }) ||
+          request.prompt[start + width] != (y + 1 == height ? 13u : 12u))
+        throw std::invalid_argument("invalid Pixtral image markers");
+    }
+    if (end - 1 <= request.restoredTokens) {
+      pixels = pixels.subspan(bytes);
+      continue;
+    }
+    if (image.pixelsOmitted) throw std::invalid_argument("missing Pixtral image pixels");
+    ++encoded;
     const auto input = shared(backend, bytes, "Pixtral image");
     std::memcpy(input.contents(), pixels.data(), bytes);
     pixels = pixels.subspan(bytes);
@@ -575,13 +651,10 @@ void NemoChonk::prepareImages(const ModelRequest &request) {
     // embedding even when the row straddles two prefill commands.
     for (uint32_t y = 0; y < height; ++y) {
       const auto start = image.offset + y * (width + 1);
-      const auto row = request.prompt.subspan(start, width);
-      if (!std::ranges::all_of(row, [](uint32_t id) { return id == 10; }) ||
-          request.prompt[start + width] != (y + 1 == height ? 13u : 12u))
-        throw std::invalid_argument("invalid Pixtral image markers");
       model.images.push_back({start, width, backend.view(output, y * width * Impl::rowBytes, width * Impl::rowBytes)});
     }
   }
+  return encoded;
 }
 
 uint32_t NemoChonk::length() const noexcept { return impl_->used; }
@@ -656,6 +729,13 @@ uint64_t NemoChonk::pageBytes() {
   const uint64_t predictorPerToken = 2 * SPARSE_MQA_WIDTH * 2 + SPARSE_INDEX_WIDTH + 1u;
   return kv::kPageTokens * (targetLayers * targetPerToken + predictorPerToken);
 }
+
+metal::AllocationResult NemoChonk::acquireHistory(const metal::AllocationAdmission &admit) {
+  if (!impl_->history.empty()) return {}; // Included in the startup reservation.
+  return admit(pageBytes() * pageCount(impl_->context), [&] { impl_->history = impl_->allocateHistory(); });
+}
+
+void NemoChonk::releaseHistory() { impl_->history.clear(); }
 
 void NemoChonk::copyPage(uint32_t from, uint32_t to) {
   if (std::max(from, to) >= pageCount(impl_->context)) throw std::out_of_range("Nano cache page");

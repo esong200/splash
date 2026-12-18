@@ -145,9 +145,19 @@ a time. To check image decoding against the server above, run
 The Metal engine keeps the weights and KV in unified memory. At full
 context the startup reservation is about 67 GiB, plus the memory macOS and
 other applications need. A smaller `--max-context` reduces the KV store.
-`--language-only` skips the vision encoder. Each request starts with empty
-recurrent state and runs alone. Additional requests queue. There is no SSD
-spill, prefix reuse, external draft or LoRA adapter for this target.
+`--language-only` skips the vision encoder. One request runs at a time.
+Additional requests queue. There is no SSD spill, external draft or LoRA
+adapter for this target.
+
+Nano automatically reuses matching prompt prefixes in memory. A checkpoint
+pairs the cached KV pages with the recurrent state and predictor readout
+(about 27 MiB extra per checkpoint). The engine saves the last full page
+before the generation prompt and a rolling checkpoint during long prefills.
+A follow-up processes the suffix from the latest matching checkpoint. Images
+fully covered by that checkpoint skip vision encoding. Changing an image or
+an earlier message limits reuse to the common prefix. Memory pressure, idle
+release and server restarts can clear the cache. Look for `cached` in the
+request log or `usage.prompt_tokens_details.cached_tokens` in the response.
 
 The target alternates gated delta products and sparse multi-query attention.
 After the first 2,048 positions each query selects up to 2,048 keys from

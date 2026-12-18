@@ -14,6 +14,28 @@ namespace {
 constexpr uint32_t kRows = 4096;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35, kText = 1000;
 
+// Owned first by the command's reservation and then by the prefix cache.
+// A cancelled command or evicted state returns the same allocation for
+// reuse. Only the engine's governor releases pooled buffers.
+class Checkpoint final : public StateReservation, public CompositeState {
+public:
+  Checkpoint(std::shared_ptr<std::vector<metal::MetalBuffer>> pool, metal::MetalBuffer buffer)
+      : pool_(std::move(pool)), buffer_(std::move(buffer)) {}
+  ~Checkpoint() override { pool_->push_back(std::move(buffer_)); }
+
+  uint64_t bytes() const noexcept override { return buffer_.allocatedBytes(); }
+  void save(const NemoChonk &model) {
+    model.saveState({static_cast<uint8_t *>(buffer_.contents()), buffer_.sizeBytes()});
+  }
+  void restore(NemoChonk &model, uint32_t tokens) const {
+    model.restoreState({static_cast<const uint8_t *>(buffer_.contents()), buffer_.sizeBytes()}, tokens);
+  }
+
+private:
+  std::shared_ptr<std::vector<metal::MetalBuffer>> pool_;
+  metal::MetalBuffer buffer_;
+};
+
 class Step final : public ModelBatchTicket {
 public:
   Step(uint64_t requestId, ModelTelemetry &metrics) : telemetry(metrics) { result.requestId = requestId; }
@@ -283,8 +305,9 @@ uint64_t ResidentDecoder::requiredBytes(uint32_t context) {
 }
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                                 uint32_t imagePatches)
-    : pages_(NemoChonk::pageCount(context)), model_(backend, directory, context, kRows, imagePatches) {
+                                 uint32_t imagePatches, metal::AllocationAdmission admit)
+    : pages_(NemoChonk::pageCount(context)), model_(backend, directory, context, kRows, imagePatches),
+      backend_(backend), admit_(std::move(admit)) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }
 
@@ -296,27 +319,29 @@ uint64_t ResidentDecoder::bytesPerPage(kv::PageForm form) const noexcept {
 
 metal::AllocationResult ResidentDecoder::allocateExtent(uint32_t extent, kv::PageForm form) {
   if (extent || allocated_ || form != kv::PageForm::Full) throw std::logic_error("invalid target extent");
+  if (const auto result = model_.acquireHistory(admit_); !result) return result;
   allocated_ = true;
   return {};
 }
 
 void ResidentDecoder::releaseExtent(uint32_t extent) {
   if (extent || !allocated_) throw std::logic_error("invalid target extent");
+  model_.releaseHistory();
   allocated_ = false;
 }
 
 void ResidentDecoder::copyPages(std::span<const kv::PageCopy> copies) {
-  if (!allocated_ || weightMemory().released()) throw std::logic_error("copy of a released target page");
+  if (!allocated_) throw std::logic_error("copy of a released target page");
   for (const auto &copy : copies) model_.copyPage(copy.from, copy.to);
 }
 
 void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
-  if (!allocated_ || weightMemory().released()) throw std::logic_error("clear of a released target page");
+  if (!allocated_) throw std::logic_error("clear of a released target page");
   for (const auto page : pages) model_.clearPage(page);
 }
 
 CommandLimits ResidentDecoder::commandLimits() const noexcept {
-  return {.commandRows = kRows, .lanes = 1};
+  return {.commandRows = kRows, .lanes = 1, .captureAtCommandEnd = true};
 }
 
 StateAdmission ResidentDecoder::begin(const ModelRequest &request) {
@@ -336,9 +361,11 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.prefill = static_cast<uint32_t>(request.prompt.size());
   sequence.limit = request.maxNewTokens;
   sequence.pendingToken.reset();
-  model_.reset(sequence.predicts());
-  model_.prepareImages(request);
-  telemetry_.imageEncodes += request.images.size();
+  // Even a scoring or constrained request can seed pages later reused by
+  // an MTP request. Build predictor history uniformly, propose only when
+  // the sequence permits it.
+  model_.reset(true);
+  telemetry_.imageEncodes += model_.prepareImages(request);
   active_ = request.id;
   return {.lane = 0};
 }
@@ -351,9 +378,57 @@ void ResidentDecoder::end(uint64_t id) {
   sequences_.erase(id);
 }
 
-std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t, uint32_t, std::shared_ptr<const CompositeState>,
+uint32_t ResidentDecoder::imageEmbeddingEnd(const ImageSpan &image) const noexcept {
+  // Pixtral inserts one text separator between adjacent embedding rows.
+  return image.end() + std::max(1u, image.gridHeight / 2) - 1;
+}
+
+std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t id, uint32_t tokens,
+                                                            std::shared_ptr<const CompositeState> state,
                                                             bool, std::function<void()>) {
-  throw std::logic_error("a resident recurrent state cannot be restored from KV alone");
+  if (active_ != id || !state || tokens >= sequences_.at(id)->prefill)
+    throw std::logic_error("invalid resident prefix restore");
+  std::static_pointer_cast<const Checkpoint>(state)->restore(model_, tokens);
+  return {}; // Shared memory. The lane is ready immediately.
+}
+
+std::shared_ptr<StateReservation> ResidentDecoder::reserveState(uint64_t id, uint32_t tokens,
+                                                                metal::AllocationFailure &refusal) {
+  if (active_ != id || !tokens || tokens > sequences_.at(id)->prefill)
+    throw std::logic_error("invalid resident checkpoint");
+  metal::MetalBuffer buffer;
+  if (idle_->empty()) {
+    const auto size = model_.stateBytes();
+    const auto result = admit_(size, [&] {
+      buffer = backend_.allocateBuffer(size, metal::BufferStorage::Shared, "Nano prefix state");
+    });
+    if (!result) {
+      refusal = result.failure;
+      return {};
+    }
+    allocationBytes_ = buffer.allocatedBytes();
+  } else {
+    buffer = std::move(idle_->back());
+    idle_->pop_back();
+  }
+  return std::make_shared<Checkpoint>(idle_, std::move(buffer));
+}
+
+std::shared_ptr<const CompositeState> ResidentDecoder::snapshot(uint64_t id) {
+  metal::AllocationFailure refusal = metal::AllocationFailure::None;
+  auto state = std::static_pointer_cast<Checkpoint>(reserveState(id, model_.length(), refusal));
+  if (state) state->save(model_);
+  return state;
+}
+
+uint64_t ResidentDecoder::idleBufferBytes(uint32_t evictedStates, bool, bool) const noexcept {
+  return (idle_->size() + evictedStates) * allocationBytes_;
+}
+
+uint64_t ResidentDecoder::releaseIdleBuffer(bool) noexcept {
+  if (idle_->empty()) return 0;
+  idle_->pop_back();
+  return allocationBytes_;
 }
 
 std::optional<std::string> ResidentDecoder::provideMask(uint64_t id, std::span<const uint32_t> words,
@@ -377,6 +452,16 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     const bool last = model_.length() + item.tokenCount == s.prefill;
     const PrefillLane lane{model_.length(), item.tokenCount};
     step->timing.work = prefillWork({&lane, 1}, 0, 1);
+    if (!item.stateCaptures.empty()) {
+      if (last || item.stateCaptures.size() != 1 ||
+          item.stateCaptures.front().tokens != model_.length() + item.tokenCount)
+        throw std::logic_error("resident checkpoint must end its prefill command");
+      auto state = std::static_pointer_cast<Checkpoint>(item.stateCaptures.front().reservation);
+      step->finish = [this, state = std::move(state)](ModelStepResult &r) {
+        state->save(model_); // Step::wait has completed all GPU writes.
+        r.capturedStates.push_back(state);
+      };
+    }
     step->command = model_.submit(item.inputTokens, last, item.pageTable, std::move(completion));
     if (last && !s.scoreTokens.empty()) {
       step->finish = [this, &s](ModelStepResult &r) {
