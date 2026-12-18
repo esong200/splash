@@ -1479,12 +1479,18 @@ ResidentCache::ResidentCache(const RuntimeResourcesConfig &config, model::Reside
     disk = openDiskTier(config, name, quota, {{model::SlotFile::slotBytesFor(target.nemo().pageBytes()), options}},
                         kvSlotLabelBytes(false), target.stateBytes(), options, false);
     if (disk.states && !disk.kv.empty()) {
-      files = std::move(disk.persistent);
-      space = std::move(disk.space);
-      target.setStateFile(disk.states);
-      auto store = std::make_unique<Tier>(target.nemo(), model::NanoSlotFormat{}, disk.kv, readers);
-      pages = store.get();
-      tier = std::move(store);
+      try {
+        auto store = std::make_unique<Tier>(target.nemo(), model::NanoSlotFormat{}, disk.kv, readers);
+        target.setStateFile(disk.states);
+        files = std::move(disk.persistent);
+        space = std::move(disk.space);
+        pages = store.get();
+        tier = std::move(store);
+      } catch (const metal::MetalAllocationError &error) {
+        // The SSD staging buffers are optional. Keep the resident model usable.
+        disk.offReason = error.what();
+        logLine("SSD cache off: ", disk.offReason, ". Nano will use RAM only.");
+      }
     }
   }
   cache = std::make_unique<Cache>(pool, pages, pages ? disk.budget : nullptr);
