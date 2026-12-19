@@ -1,6 +1,7 @@
 """Check Nano prompt reuse on an isolated local Splash server.
 
     python dev/tools/nano_prefix.py --port 18134 --prompt-tokens 8192
+    python dev/tools/nano_prefix.py --port 18134 --tools-only --prompt-tokens 1120 --idle-cycles 3 --wait-for-idle 30
 
 For the SSD test, enable persistent caching and run these commands on the
 same model and cache directory, stopping the server cleanly between them.
@@ -46,6 +47,18 @@ def request(port, path, payload=None):
         return json.load(response)
 
 
+TOOL_NAMES = (
+    "inspect_grid",
+    "locate_tile",
+    "scan_path",
+    "list_levels",
+    "place_flag",
+    "move_cursor",
+    "draw_arrow",
+    "read_score",
+)
+
+
 def prompt(args, model, color):
     # Keep the image in the first page. Changing only its pixels must
     # invalidate even the first cached page, despite identical token IDs.
@@ -55,6 +68,11 @@ def prompt(args, model, color):
         f"\nWrite {label} alone on line one. On line two begin copying "
         f"this TypeScript exactly, without Markdown fences.\n\n{CODE}"
     )
+    if args.tools_only:
+        instruction = (
+            "\nList all eight available function names, one per line, in their "
+            "original order. Return only the names. Do not call any functions."
+        )
     lines = (
         " The river winds through the valley.",
         " Thin clouds pass above the lake.",
@@ -72,6 +90,18 @@ def prompt(args, model, color):
             messages=[dict(role="user", content=content)],
             reasoning_effort="none",
         )
+        if args.tools_only:
+            body["tools"] = [
+                dict(
+                    type="function",
+                    function=dict(
+                        name=name,
+                        description=name.replace("_", " "),
+                        parameters=dict(type="object", properties={}),
+                    ),
+                )
+                for name in TOOL_NAMES
+            ]
         size = request(args.port, CHAT + "/count_tokens", body)["input_tokens"]
         if size == args.prompt_tokens:
             return body
@@ -82,7 +112,13 @@ def prompt(args, model, color):
 
 
 def idle_status(port):
+    # The engine can briefly publish stale telemetry while releasing weights.
+    # Never compare a pre-release snapshot to a later request.
+    deadline = time.monotonic() + 5
     status = request(port, "/status")
+    while status["transport"]["status_stale"] and time.monotonic() < deadline:
+        time.sleep(0.1)
+        status = request(port, "/status")
     if status["transport"]["status_stale"] or status["active_requests"]:
         raise RuntimeError("Use an idle, isolated server for row counts")
     return status
@@ -126,7 +162,8 @@ def run(args, model, color, out, seed=None):
         details = usage["prompt_tokens_details"]
         cached = details["cached_tokens"]
         total = usage["prompt_tokens"]
-        name = ("image" if color else "text") + "-" + case
+        kind = "tools" if args.tools_only else "image" if color else "text"
+        name = kind + "-" + case
         record = dict(
             case=name,
             model=model,
@@ -156,7 +193,9 @@ def run(args, model, color, out, seed=None):
             ),
             flush=True,
         )
-        if not text or not ids or not record["drafted"]:
+        if args.tools_only and not all(name in text for name in TOOL_NAMES):
+            raise AssertionError(f"{name}: missing tool names")
+        if not text or not ids or (not args.tools_only and not record["drafted"]):
             raise AssertionError(f"{name}: missing visible answer or MTP proposals")
         if not (
             cached == timing["cache_n"]
@@ -218,6 +257,25 @@ def run(args, model, color, out, seed=None):
     initial = trial("cold", first)
     if trial("repeat", first, hit=True) != initial:
         raise AssertionError("Warm repeat differs from the cold greedy result")
+    for cycle in range(1, args.idle_cycles + 1):
+        if args.wait_for_idle:
+            deadline = time.monotonic() + args.wait_for_idle
+            while not idle_status(args.port)["weights"]["released"]:
+                if time.monotonic() >= deadline:
+                    raise AssertionError("Idle timer did not release weights")
+                time.sleep(0.25)
+        else:
+            request(args.port, "/v1/memory/release", {})
+        status = idle_status(args.port)["weights"]
+        if not status["released"] or status["restoring"]:
+            raise AssertionError("Could not confirm weight release")
+        if trial(f"wake-{cycle}", first, hit=True) != initial:
+            raise AssertionError("Cached reply changed after idle weight release")
+        awake = idle_status(args.port)["weights"]
+        if awake["released"] or awake["restores"] <= status["restores"]:
+            raise AssertionError("Cached replay did not restore the weights")
+    if args.tools_only:
+        return
     follow = dict(
         first,
         messages=[
@@ -248,6 +306,18 @@ def main():
     cli.add_argument("--port", type=int, default=8000)
     cli.add_argument("--prompt-tokens", type=int, default=8192)
     cli.add_argument("--tokens", type=int, default=64)
+    cli.add_argument(
+        "--idle-cycles",
+        type=int,
+        default=0,
+        help="Release and restore the isolated server's weights between replays",
+    )
+    cli.add_argument(
+        "--wait-for-idle",
+        type=int,
+        default=0,
+        help="Wait this many seconds for the idle timer instead of forcing release",
+    )
     cli.add_argument("--out", type=Path)
     disk = cli.add_mutually_exclusive_group()
     disk.add_argument(
@@ -263,8 +333,19 @@ def main():
     )
     group = cli.add_mutually_exclusive_group()
     group.add_argument("--text-only", action="store_true")
+    group.add_argument(
+        "--tools-only",
+        action="store_true",
+        help="Replay the eight-tool idle regression",
+    )
     group.add_argument("--image-only", action="store_true")
     args = cli.parse_args()
+    if args.idle_cycles < 0 or args.wait_for_idle < 0:
+        cli.error("Idle cycles and timeout must be nonnegative")
+    if args.wait_for_idle and not args.idle_cycles:
+        cli.error("--wait-for-idle requires --idle-cycles")
+    if args.idle_cycles and (args.seed_disk or args.check_disk):
+        cli.error("Run idle cycles separately from restart checks")
     model = request(args.port, "/v1/models")["data"][0]
     limit = model["max_model_len"]
     print(f"model={model['id']} context={limit}", flush=True)
@@ -274,8 +355,10 @@ def main():
     cases = {"text": None, "image": "RED"}
     if args.image_only:
         del cases["text"]
-    if args.text_only:
+    if args.text_only or args.tools_only:
         del cases["image"]
+    if args.tools_only and path:
+        cli.error("Use text and image prompts for the restart test")
     seed = None
     if path:
         if args.out and args.out.resolve() == path.resolve():

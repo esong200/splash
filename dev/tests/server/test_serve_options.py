@@ -378,7 +378,13 @@ class ServeOptionsTests(unittest.TestCase):
         for size, persistent in (("0", False), ("32G", False), ("32G", True)):
             options = ["--sparse-kv-memory", "8G", "--max-cache-disk", size]
             if persistent:
-                options += ["--persistent-cache", "--cache-dir", "/tmp/nano-cache"]
+                options += [
+                    "--persistent-cache",
+                    "--cache-dir",
+                    "/tmp/nano-cache",
+                    "--max-concurrent-requests",
+                    "8",
+                ]
             args = api.parse_args([*SERVER_ARGS, *options])
             api._resident_options(args)
             command = api._native_command(args, args.model_root)
@@ -388,10 +394,27 @@ class ServeOptionsTests(unittest.TestCase):
             )
             self.assertEqual("--persistent-cache" in command, persistent)
             self.assertEqual("--cache-dir" in command, persistent)
+            self.assertEqual(args.max_concurrent_requests, 8 if persistent else 4)
+            if persistent:
+                self.assertEqual(
+                    command[command.index("--max-concurrent-requests") + 1], "8"
+                )
 
     def test_resident_options_match_the_layout(self):
         args = api.parse_args(
-            [*SERVER_ARGS, "--max-context", "1048576", "--gpu-share", "65"]
+            [
+                *SERVER_ARGS,
+                "--max-context",
+                "1048576",
+                "--max-concurrent-requests",
+                "2",
+                "--gpu-share",
+                "65",
+                "--weights",
+                "auto",
+                "--expert-memory",
+                "28G",
+            ]
         )
         api._resident_options(args)
         command = api._native_command(args, args.model_root)
@@ -399,18 +422,16 @@ class ServeOptionsTests(unittest.TestCase):
         with self.assertRaisesRegex(api.OptionError, "--flash-ane-indexer"):
             api._resident_options(api.parse_args([*SERVER_ARGS, "--flash-ane-indexer"]))
         for flag, value in (
-            ("--max-concurrent-requests", "1"),
+            ("--max-concurrent-requests", "2"),
             ("--kv-format", "bf16"),
-            ("--expert-memory", "off"),
+            ("--expert-memory", str(28 << 30)),
             ("--gpu-share", "65"),
+            ("--weights", "auto"),
         ):
             self.assertEqual(command[command.index(flag) + 1], value)
         for flag, value in (
-            ("--max-concurrent-requests", "2"),
-            ("--expert-memory", "8G"),
             ("--kv-format", "nvfp4"),
             ("--state-format", "bf16"),
-            ("--weights", "auto"),
         ):
             with self.subTest(flag=flag):
                 args = api.parse_args([*SERVER_ARGS, flag, value])

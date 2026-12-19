@@ -114,15 +114,32 @@ deleting it in the app removes every installation of the model.
 
 ## NemoChonk Nano Preview
 
-Use the [original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
-or point `--model-dir` at a local copy. The directory needs `params.json`,
-`tekken.json` and the complete set of `consolidated-*.safetensors` shards.
-The original has four shards. A repacked checkpoint can have more. The
-shards contain the vision encoder and the predictor.
+Use the [original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview),
+point `--model-dir` at a local copy, or serve a `nemochonk` GGUF release such
+as [unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF)
+(`:UD-Q8_K_XL` BF16 trunk + MXFP4 experts, or `:UD-Q4_K_XL` Q8_0 trunk + MXFP4
+experts). Native Mistral checkpoints need `params.json`, `tekken.json` and a
+complete set of `consolidated-*.safetensors` shards. The original has four.
+Repacked checkpoints can have more. GGUF installs automatically derive
+Tekken v15 tokenization from the GGUF header and pair companion `mtp-*.gguf`
+predictors (optional) and `mmproj-*.gguf`
+Pixtral vision projectors (`BF16` preferred over `F16`).
 
 ```sh
 ./splash serve --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --model-dir "$MODEL_DIR" --offline --max-context 1048576
+
+./splash serve --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q4_K_XL
+```
+
+By default NemoChonk uses its built-in MTP predictor (`mtp_layers.0` or
+companion `mtp-*.gguf`). To draft with an external DFlash2 checkpoint instead
+(e.g. a Hub repo or local directory trained against Nano's `[5, 21, 39, 57, 72]`
+hidden taps), pass `--draft-model` as shown below.
+
+```sh
+./splash serve --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --draft-model DominicVonk/NemoChonk-Nano-95B-A7B-DFlash2
 ```
 
 For a prepared local OpenUncensored checkpoint, set `MODEL_DIR` to the
@@ -142,12 +159,11 @@ address shown under **Local Network** for API clients. Run one copy at
 a time. To check image decoding against the server above, run
 `.venv/bin/python dev/tools/nano_vision.py --port 18133 --tasks ui --tokens 256 --expect-image-mtp on --out build/nano-ui.jsonl`.
 
-The Metal engine keeps the weights and KV in unified memory. At full
-context the startup reservation is about 67 GiB, plus the memory macOS and
-other applications need. A smaller `--max-context` reduces the KV store.
-`--language-only` skips the vision encoder. One request runs at a time.
-Additional requests queue. Nano uses its built-in predictor and does
-not accept an external draft or LoRA adapter.
+The Metal engine keeps active KV in unified memory. A smaller `--max-context` reduces the KV store.
+`--language-only` skips the vision encoder. Up to eight requests can decode
+concurrently with `--max-concurrent-requests` (default 4). Each lane keeps
+its own recurrent state and shares the KV page pool. Additional requests
+queue. Nano does not support LoRA adapters.
 
 ### Nano prompt cache
 
@@ -164,7 +180,7 @@ weights, active requests, fixed KV storage and transfer buffers. Eviction
 frees KV slots for reuse within the engine. The process can still use
 more than the RAM budget. Splash copies eligible checkpoints in the
 background and reclaims older prefixes as space runs low. Copies preserve
-the exact runtime representation. The weights and active context stay in
+the exact runtime representation. The active context stays in
 unified memory. Choose a private **Folder** because cache files can
 contain sensitive prompt data. Nano keeps separate checkpoint directories
 under `nemo/` there.
@@ -189,20 +205,36 @@ run `.venv/bin/python dev/tools/nano_prefix.py --port 18133 --seed-disk build/se
 stop the server cleanly, start it again with the same settings and repeat
 the test with `--check-disk` in place of `--seed-disk`.
 
+The idle timer can release weights while cached pages are still in use.
+Splash retains those pages until the cache releases them. After a change
+to the checkpoint, loaded precision, predictor, projector or storage layout,
+Splash starts a separate cache. To exercise the idle timer on an isolated
+server, launch it with `--idle-release 5s` and run
+`.venv/bin/python dev/tools/nano_prefix.py --port 18133 --idle-cycles 2 --wait-for-idle 30`.
+
+To check the eight-tool idle regression, add
+`--tools-only --prompt-tokens 1120` to that test command. It checks
+that the reply still lists every tool after each wake-up.
+
 The target alternates gated delta products and sparse multi-query attention.
 After the first 2,048 positions each query selects up to 2,048 keys from
 its entire causal history. Target KV and index caches store block-scaled
-FP8 E4M3 codes with per-128-channel power-of-two scales, while predictor KV
-stays BF16. The routed experts use the original MXFP4 codes. For
-unconstrained text generation (both greedy and sampled) the built-in
-predictor proposes up to three tokens using a draft-only Q4 shadow copy of
-the LM head; target verification runs exact BF16 and retains the recurrent
-state of the accepted prefix (with lossless rejection sampling when
-`temperature > 0`). On image prompts the predictor uses the same projected
-Pixtral embeddings as the target during prefill, retaining the text embeddings
-for row separators. The normal text verification path runs after prefill.
-Grammar constraints and one-token limits disable proposals. Sampled requests
-with penalties or a thinking budget also use target-only decoding.
+FP8 E4M3 codes. Predictor KV uses the same format. Both store values with
+per-128-channel power-of-two scales. The routed experts retain
+their MXFP4 codes. With `--weights original` (the default), the native
+checkpoint retains its BF16 trunk. Use `--weights auto` to convert the trunk
+and target LM head to Q8_0. Embeddings, routers, norms and the vision encoder
+keep their original precision. `--expert-memory` controls expert streaming.
+With `auto`, Splash keeps all experts in memory when the budget allows.
+A size such as `28G` limits the expert cache. The setting `off` disables
+streaming.
+
+The built-in predictor adapts its depth up to three tokens. It uses a
+draft-only Q4 copy of the LM head. Prompt lookup can copy up to seven
+matching tokens. The target verifies proposals and retains the recurrent
+state of the accepted prefix. Image prompts use the projected Pixtral
+embeddings in both the target and predictor, retaining text embeddings for
+row separators. Grammar constraints or a one-token limit disable proposals.
 
 The server uses Tekken v15 for chat and tool history. Direct answers and
 greedy decoding are the defaults. Set `reasoning_effort` to `low`, `high`

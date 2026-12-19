@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -203,6 +204,44 @@ class TekkenTest(unittest.TestCase):
                     [user, assistant, reminder, dict(result, tool_call_id=other)]
                 )
 
+    def test_agent_retry_keeps_reasoning_with_parallel_calls_and_reminders(self):
+        calls = [
+            dict(
+                type="function",
+                id="call_vscode_" + name,
+                function=dict(name="mcp_editor." + name, arguments="{}"),
+            )
+            for name in ("read", "check")
+        ]
+        job = self.prepare(
+            [
+                dict(role="user", content="Check the repo."),
+                dict(
+                    role="assistant",
+                    content=None,
+                    reasoning_content="Review both files.",
+                    tool_calls=calls,
+                ),
+                dict(role="tool", tool_call_id=calls[0]["id"], content="file"),
+                dict(role="assistant", content=None, reasoning_content="failed retry"),
+                dict(role="user", content="Editor settings."),
+                dict(role="tool", tool_call_id=calls[1]["id"], content="passed"),
+                dict(role="developer", content="Context 42%."),
+            ],
+            reasoning_effort="max",
+        )
+        text = self.tokenizer.decode(list(job.prompt_tokens))
+        self.assertIn(
+            "[/INST][THINK]Review both files.[/THINK]"
+            "[TOOL_CALLS]mcp_editor.read[ARGS]{}"
+            "[TOOL_CALLS]mcp_editor.check[ARGS]{}</s>"
+            "[TOOL_RESULTS]file[/TOOL_RESULTS][TOOL_RESULTS]passed[/TOOL_RESULTS]"
+            "[INST]Editor settings.[/INST][SYSTEM_PROMPT]Context 42%.[/SYSTEM_PROMPT]"
+            "[THINK]",
+            text,
+        )
+        self.assertNotIn("failed retry", text)
+
     def test_malformed_tool_history_stays_private(self):
         first = dict(role="user", content="private text")
         with self.assertRaises(APIError) as caught:
@@ -248,14 +287,48 @@ class TekkenTest(unittest.TestCase):
         policy = tool_policy({"weather": dict(type="object")})
         for streaming in (False, True):
             projector = StreamingToolCallProjector(
-                policy, "test", syntax=TEKKEN.call_syntax, streaming=streaming
+                policy,
+                "0123456789abcdef",
+                syntax=TEKKEN.call_syntax,
+                streaming=streaming,
             )
             events = put(projector, text, 1)
             _, calls, owed = projector.finish(False)
             self.assertEqual(
                 [call["function"]["arguments"] for call in calls], [first, "{}"]
             )
+            ids = [call["id"] for call in calls]
+            short_ids = [re.sub(r"[^a-zA-Z0-9]", "", i)[:9] for i in ids]
+            self.assertEqual(len(set(short_ids)), 2)
             self.assertEqual(streamed_arguments(events + owed), first + "{}")
+
+        # End-to-end follow-up check: truncating Tekken parallel call IDs to the
+        # first 9 alphanumeric characters (as Mistral clients such as OpenCode do)
+        # must still pass Tekken's duplicate-ID validator, including indices >= 10
+        # against a request ID starting with "0".
+        tool = dict(
+            type="function",
+            function=dict(name="weather", parameters=dict(type="object")),
+        )
+        many_text = "[TOOL_CALLS]weather[ARGS]{}" * 11
+        projector = StreamingToolCallProjector(
+            policy, "0abcde1234567890", syntax=TEKKEN.call_syntax, streaming=False
+        )
+        put(projector, many_text, 7)
+        _, calls, _ = projector.finish(False)
+        short_calls = [
+            {**c, "id": re.sub(r"[^a-zA-Z0-9]", "", c["id"])[:9]} for c in calls
+        ]
+        self.assertEqual(len({c["id"] for c in short_calls}), 11)
+        follow_up = [
+            dict(role="user", content="Weather?"),
+            dict(role="assistant", content="", tool_calls=short_calls),
+            *(
+                dict(role="tool", tool_call_id=c["id"], content="ok")
+                for c in short_calls
+            ),
+        ]
+        self.assertGreater(len(self.prepare(follow_up, tools=[tool]).prompt_tokens), 0)
 
     def test_structured_array_keeps_quoted_calls_as_text(self):
         text = '[{"literal":"[TOOL_CALLS]weather[ARGS]{}"}]'
@@ -268,3 +341,147 @@ class TekkenTest(unittest.TestCase):
             )
             put(projector, text, 1)
             self.assertEqual(projector.finish(False)[0], text)
+
+    def test_head_tokens_marks_system_prompt_before_inst(self):
+        job = self.prepare(
+            [
+                dict(role="system", content="You are a precise assistant."),
+                dict(role="user", content="Hello"),
+            ]
+        )
+        inst = self.tokenizer.convert_tokens_to_ids("[INST]")
+        self.assertGreater(job.head_tokens, 0)
+        self.assertEqual(job.prompt_tokens[job.head_tokens], inst)
+
+    def test_later_system_message_after_tool_or_assistant_renders_in_place(self):
+        tool = dict(
+            type="function",
+            function=dict(name="weather", parameters=dict(type="object")),
+        )
+        call1 = dict(
+            id="call1",
+            type="function",
+            function=dict(name="weather", arguments={"city": "Paris"}),
+        )
+        call2 = dict(
+            id="call2",
+            type="function",
+            function=dict(name="weather", arguments={"city": "Rome"}),
+        )
+        inst = self.tokenizer.convert_tokens_to_ids("[INST]")
+
+        # System (and developer) right after tool result renders in place and preserves head_tokens.
+        for role in ("system", "developer"):
+            job = self.prepare(
+                [
+                    dict(role="system", content="Base instructions."),
+                    dict(role="user", content="Weather?"),
+                    dict(role="assistant", content="", tool_calls=[call1]),
+                    dict(role="tool", tool_call_id="call1", content="sunny"),
+                    dict(role=role, content="context 42%"),
+                ],
+                tools=[tool],
+            )
+            rendered = self.tokenizer.decode(list(job.prompt_tokens))
+            self.assertIn(
+                "[TOOL_RESULTS]sunny[/TOOL_RESULTS][SYSTEM_PROMPT]context 42%[/SYSTEM_PROMPT][THINK][/THINK]",
+                rendered,
+            )
+            self.assertGreater(job.head_tokens, 0)
+            self.assertEqual(job.prompt_tokens[job.head_tokens], inst)
+
+        # System after tool result followed by a user turn.
+        job_user = self.prepare(
+            [
+                dict(role="system", content="Base instructions."),
+                dict(role="user", content="Weather?"),
+                dict(role="assistant", content="", tool_calls=[call1]),
+                dict(role="tool", tool_call_id="call1", content="sunny"),
+                dict(role="system", content="context 42%"),
+                dict(role="user", content="Continue"),
+            ],
+            tools=[tool],
+        )
+        self.assertIn(
+            "[TOOL_RESULTS]sunny[/TOOL_RESULTS][SYSTEM_PROMPT]context 42%[/SYSTEM_PROMPT][INST]Continue[/INST][THINK][/THINK]",
+            self.tokenizer.decode(list(job_user.prompt_tokens)),
+        )
+
+        # System after an assistant text turn (both trailing and before a user turn).
+        job_asst = self.prepare(
+            [
+                dict(role="system", content="Base instructions."),
+                dict(role="user", content="Hi"),
+                dict(role="assistant", content="Hello"),
+                dict(role="system", content="reminder"),
+            ]
+        )
+        self.assertIn(
+            "Hello</s>[SYSTEM_PROMPT]reminder[/SYSTEM_PROMPT][THINK][/THINK]",
+            self.tokenizer.decode(list(job_asst.prompt_tokens)),
+        )
+        job_asst_user = self.prepare(
+            [
+                dict(role="system", content="Base instructions."),
+                dict(role="user", content="Hi"),
+                dict(role="assistant", content="Hello"),
+                dict(role="system", content="reminder"),
+                dict(role="user", content="Next"),
+            ]
+        )
+        self.assertIn(
+            "Hello</s>[SYSTEM_PROMPT]reminder[/SYSTEM_PROMPT][INST]Next[/INST][THINK][/THINK]",
+            self.tokenizer.decode(list(job_asst_user.prompt_tokens)),
+        )
+
+        # Blocked: system must not split an assistant tool call from its tool result,
+        # or split consecutive tool results.
+        for bad_messages in (
+            [
+                dict(role="system", content="Base instructions."),
+                dict(role="user", content="Weather?"),
+                dict(role="assistant", content="", tool_calls=[call1]),
+                dict(role="system", content="mid"),
+                dict(role="tool", tool_call_id="call1", content="sunny"),
+            ],
+            [
+                dict(role="system", content="Base instructions."),
+                dict(role="user", content="Weather?"),
+                dict(role="assistant", content="", tool_calls=[call1, call2]),
+                dict(role="tool", tool_call_id="call1", content="sunny"),
+                dict(role="system", content="mid"),
+                dict(role="tool", tool_call_id="call2", content="cloudy"),
+            ],
+        ):
+            with self.assertRaises(APIError) as ctx:
+                self.prepare(bad_messages, tools=[tool])
+            self.assertEqual(ctx.exception.status, 400)
+
+    def test_an_assistant_turn_keeps_its_reasoning_before_its_call(self):
+        tool = dict(
+            type="function",
+            function=dict(name="weather", parameters=dict(type="object")),
+        )
+        call = dict(
+            id="call1",
+            type="function",
+            function=dict(name="weather", arguments={"city": "Paris"}),
+        )
+        for field in ("reasoning_content", "reasoning"):
+            job = self.prepare(
+                [
+                    dict(role="user", content="Weather?"),
+                    dict(
+                        role="assistant",
+                        content="",
+                        tool_calls=[call],
+                        **{field: "Look it up"},
+                    ),
+                    dict(role="tool", tool_call_id="call1", content="sunny"),
+                ],
+                tools=[tool],
+            )
+            self.assertIn(
+                "[/INST][THINK]Look it up[/THINK][TOOL_CALLS]weather",
+                self.tokenizer.decode(list(job.prompt_tokens)),
+            )

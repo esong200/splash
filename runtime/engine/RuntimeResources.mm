@@ -1476,11 +1476,11 @@ ResidentCache::ResidentCache(const RuntimeResourcesConfig &config, model::Reside
     auto readers = std::make_shared<model::SsdReaders>(Tier::kWholeRestoreReaders);
     const model::SlotFile::Options options{.deferWrites = readers->criticalBusyProbe()};
     const auto name = target.nemo().cacheNamespace().substr(0, CacheDirectory::kNamespaceDigits);
-    disk = openDiskTier(config, name, quota, {{model::SlotFile::slotBytesFor(target.nemo().pageBytes()), options}},
+    disk = openDiskTier(config, name, quota, {{model::SlotFile::slotBytesFor(target.nemo().layout().payloadBytes()), options}},
                         kvSlotLabelBytes(false), target.stateBytes(), options, false);
     if (disk.states && !disk.kv.empty()) {
       try {
-        auto store = std::make_unique<Tier>(target.nemo(), model::NanoSlotFormat{}, disk.kv, readers);
+        auto store = std::make_unique<Tier>(target.nemo(), target.nemo().layout(), disk.kv, readers);
         target.setStateFile(disk.states);
         files = std::move(disk.persistent);
         space = std::move(disk.space);

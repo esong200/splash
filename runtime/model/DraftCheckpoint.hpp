@@ -29,6 +29,7 @@ public:
   [[nodiscard]] WeightFile model();
   // Whether the checkpoint ships its mask token's embedding (kDraftMaskEmbedding),
   // which model.bin then holds after the selector's codebooks.
+  [[nodiscard]] const SafetensorsCheckpoint &checkpoint() const noexcept { return planned_->checkpoint; }
   [[nodiscard]] bool hasMaskEmbedding() const noexcept;
 
 private:

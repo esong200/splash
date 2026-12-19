@@ -592,6 +592,47 @@ struct ServeSettingsTests {
             == ["Start Without Projector", "Start Without Draft", "Start Without Projector and Draft", "Remove from List"])
     }
 
+    @Test func nanoExecutionOptionsNeverInheritQwenValues() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "nano-execution-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let defaults = UserDefaults.kept(in: directory)
+        let qwen = ModelFamily()
+        let nano = ModelFamily(isNano: true).weights(quantizable: true)
+        let original = ["--weights": "auto", "--expert-memory": "16G", "--max-concurrent-requests": "8"]
+        defaults.set(original, forKey: Preference.launchOptions)
+        // An existing cache profile predates these three Nano controls.
+        defaults.set(["--max-cache-disk": "48G", "--persistent-cache": "true"], forKey: "nanoCache")
+        var settings = ServeSettings.current(defaults)
+        func args(_ settings: ServeSettings, _ family: ModelFamily) -> [String] {
+            settings.usable(by: family).serveArguments(model: "a/b")
+        }
+        let standard = ServeSettings().serveArguments(model: "a/b")
+            + ["--sparse-kv-memory", "8G", "--max-cache-disk", "48G", "--persistent-cache"]
+        #expect(args(settings, nano) == standard)
+        #expect(settings.defaults(for: qwen).needsLocalPreparation([nano]))
+        #expect(args(settings, qwen) == ServeSettings(values: original).serveArguments(model: "a/b"))
+        let flags = LaunchOption.options(nano: true).map(\.flag)
+        for flag in original.keys {
+            #expect(flags.filter { $0 == flag }.count == 1)
+            #expect(!settings.modified(flag, for: nano))
+        }
+
+        settings["--weights", nano: true] = "auto"
+        settings["--expert-memory", nano: true] = "off"
+        settings["--max-concurrent-requests", nano: true] = "2"
+        settings.save(defaults)
+        let saved = ServeSettings.current(defaults)
+        #expect(saved == settings)
+        #expect(args(saved, nano) == ServeSettings().serveArguments(model: "a/b")
+            + ["--max-concurrent-requests", "2", "--weights", "auto", "--expert-memory", "off",
+               "--sparse-kv-memory", "8G", "--max-cache-disk", "48G", "--persistent-cache"])
+        #expect(!args(saved, nano.weights(quantizable: nil)).contains("--weights"))
+        #expect(!args(saved, nano.weights(quantizable: false)).contains("--weights"))
+        #expect(saved.defaults(for: nano).usable(by: qwen).values == original)
+        #expect(args(saved.defaults(for: qwen), nano) == args(saved, nano))
+        #expect(!args(saved.defaults(for: nano), nano).contains("--weights"))
+    }
+
     @Test func nanoCacheIsIndependentAcrossRestartsAndResets() throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "nano-options-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -2245,6 +2286,9 @@ struct ModelFamilyTests {
         state.options["--port"] = String(fake.port)
         state.options["--max-cache-disk"] = "16G"
         state.options["--max-cache-disk", nano: true] = "48G"
+        state.options["--expert-memory"] = "16G"
+        state.options["--max-concurrent-requests"] = "8"
+        state.options["--max-concurrent-requests", nano: true] = "2"
         #expect(state.family(of: model.path).isNano)
         state.options["--cache-dir", nano: true] = "/tmp/Nano Cache"
         #expect(state.settings(for: "a/Nano")["--max-cache-disk"] == "48G")
@@ -2252,10 +2296,14 @@ struct ModelFamilyTests {
         state.start(model.path)
         try await waitFor(state.server.phase == .ready, "first local Nano start")
         #expect(state.server.settings["--max-cache-disk"] == "48G")
+        #expect(state.server.settings["--max-concurrent-requests"] == "2")
+        #expect(state.server.settings["--expert-memory"] == nil)
         #expect(!state.optionsChanged)
         state.start("b/Qwen")
         try await waitFor(state.server.phase == .ready && state.server.model == "b/Qwen", "switch back to Qwen")
         #expect(state.server.settings["--max-cache-disk"] == "16G")
+        #expect(state.server.settings["--max-concurrent-requests"] == "8")
+        #expect(state.server.settings["--expert-memory"] == "16G")
         #expect(state.server.settings["--sparse-kv-memory"] == nil)
         #expect(state.server.settings["--persistent-cache"] == nil)
         #expect(state.server.settings["--cache-dir"] == nil)

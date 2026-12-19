@@ -13,6 +13,7 @@ from mistral_common.exceptions import (
     InvalidToolMessageException,
     MistralCommonException,
 )
+from mistral_common.protocol.instruct.messages import Roles
 from mistral_common.protocol.instruct.normalize import get_normalizer
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from mistral_common.protocol.instruct.validator import MistralRequestValidatorV15
@@ -53,6 +54,40 @@ class _SplashValidator(MistralRequestValidatorV15):
     def _validate_function_call(self, function_call):
         # Long and namespaced names must match the declaration verbatim.
         self._check_name(function_call.name)
+
+    def _validate_message_order(self, messages):
+        # InstructTokenizerV15 encodes any SystemMessage in place as
+        # [SYSTEM_PROMPT]...[/SYSTEM_PROMPT]. Allow later system turns after
+        # tool results and non-tool-call assistant turns (matching
+        # server/chat_templates.py), while still rejecting system turns that
+        # split a tool call from its tool results.
+        previous = None
+        for message in messages:
+            if previous is not None:
+                if previous.role == Roles.system:
+                    expected = {Roles.user, Roles.assistant, Roles.system}
+                elif previous.role == Roles.user:
+                    expected = {Roles.assistant, Roles.system, Roles.user}
+                elif previous.role == Roles.assistant:
+                    expected = {Roles.assistant, Roles.user, Roles.tool}
+                    if not previous.tool_calls:
+                        expected.add(Roles.system)
+                elif previous.role == Roles.tool:
+                    expected = {
+                        Roles.assistant,
+                        Roles.tool,
+                        Roles.user,
+                        Roles.system,
+                    }
+                else:
+                    raise InvalidMessageStructureException(
+                        f"Unexpected role '{previous.role}'"
+                    )
+                if message.role not in expected:
+                    raise InvalidMessageStructureException(
+                        f"Unexpected role '{message.role}' after role '{previous.role}'"
+                    )
+            previous = message
 
 
 def _agent_history(messages):
@@ -166,6 +201,10 @@ class Tekken:
         vocab = {b.decode("latin1").translate(table): i for b, i in regular.items()}
         self.backend_tokenizer = Tokenizer(models.WordLevel(vocab=vocab | special))
         self.backend_tokenizer.decoder = decoders.ByteLevel()
+        self._turn_openings = tuple(
+            tuple(self.encode(text, add_special_tokens=False))
+            for text in TEKKEN.turn_openings
+        )
 
     def convert_tokens_to_ids(self, text):
         return self.tok.get_special_token(text)
@@ -214,6 +253,11 @@ class Tekken:
                 message = {"role": item["role"], "content": item["content"]}
                 if "tool_call_id" in item:
                     message["tool_call_id"] = item["tool_call_id"]
+                # An assistant turn keeps its reasoning, as the model's own
+                # template renders it: without it, each step of an agent loop
+                # plans again from its tool calls alone.
+                if item.get("reasoning_content"):
+                    message["reasoning_content"] = item["reasoning_content"]
                 if item.get("tool_calls"):
                     calls = []
                     for call in item["tool_calls"]:
@@ -257,5 +301,7 @@ class Tekken:
             positions,
             thinking and add_generation_prompt,
             len(suffix),
-            _head_tokens(messages, None, ids, turn_openings),
+            _head_tokens(
+                messages, prompt.tools, ids, self._turn_openings or turn_openings
+            ),
         )

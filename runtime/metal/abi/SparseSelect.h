@@ -9,8 +9,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 
 #ifdef __METAL_VERSION__
-inline uint sparse_address(device const uint *pages, uint position, uint page_offset) {
-  position += page_offset;
+inline uint sparse_address(device const uint *pages, uint position) {
   constexpr uint size = SPLASH_TARGET_KV_BLOCK_TOKENS;
   return pages[position / size] * size + position % size;
 }
@@ -35,6 +34,7 @@ struct SparseSelectParams {
 #define SPARSE_QUERY_HEADS 16u
 #define SPARSE_MQA_WIDTH 256u
 #define SPARSE_KEYS 2048u
+#define SPARSE_MQA_SPLIT_KEYS 128u
 #define SPARSE_MQA_MAX_SPLITS 16u
 
 struct SparseRows {
@@ -42,5 +42,31 @@ struct SparseRows {
   uint32_t rows;
   uint32_t score_stride;
   uint32_t splits;
-  uint32_t page_offset; // physical token displacement, zero for target, one for MTP
+  uint32_t slot_bias;
+};
+
+#define SPARSE_MAX_BATCH_ROWS 32u
+
+struct SparseRowMeta {
+  uint32_t position;
+  uint32_t page_table;
+  uint32_t src_row;
+  uint32_t pad;
+};
+
+struct SparseBatchRows {
+  uint32_t total_rows;
+  uint32_t score_stride;
+  uint32_t splits;
+  uint32_t slot_bias;
+  SparseRowMeta row[SPARSE_MAX_BATCH_ROWS];
+};
+
+struct SparseBatchSelectParams {
+  uint32_t score_stride;
+  uint32_t top_k;
+  uint32_t shards;
+  uint32_t row_scratch_bytes;
+  uint32_t lengths[SPARSE_MAX_BATCH_ROWS];
+  uint32_t dst_rows[SPARSE_MAX_BATCH_ROWS];
 };

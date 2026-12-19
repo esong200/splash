@@ -1281,11 +1281,9 @@ def check_serve_arguments(parser, args):
         )
 
 
-# The single-lane resident target loads the published weights and keeps
-# active KV in memory. Saved prefixes may move to SSD at exact precision.
+# The resident target keeps active KV in memory. Saved prefixes may move
+# to SSD at exact precision. None means the option has no effect here.
 RESIDENT_OPTIONS: dict[str, int | str | None] = {
-    "--max-concurrent-requests": 1,
-    "--expert-memory": "off",
     "--kv-format": "bf16",
     "--activations": "bf16",
     "--verify-rows": "all",
@@ -1298,7 +1296,6 @@ RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--disable-ane": True,
     "--flash-ane-indexer": None,
     "--recalibrate-ane": None,
-    "--weights": None,
 }
 
 

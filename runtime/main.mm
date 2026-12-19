@@ -313,7 +313,7 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
   return exit;
 }
 
-// Single-sequence targets own their KV extent and state. They share the
+// Resident targets own their KV extent and per-lane state. They share the
 // native scheduler, framing, command control and memory admission with
 // targets whose external draft and paged state need a full resource plan.
 int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &transport) {
@@ -321,6 +321,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   auto &resources = config.resources;
   auto &core = config.nativeLoop.engine;
   const auto context = core.maxContext;
+  const auto lanes = resources.lanes;
   core.maxImagePatches = std::filesystem::is_directory(resources.modelRoot / "vision") ? resources.maximumImagePatches : 0;
   core.imagePatchPixels = ResidentModel::imagePatchPixels;
   metal::MetalBackend backend(resources.metallibPath);
@@ -333,16 +334,63 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   governor.setPressure(resources.memoryPressure());
   auto admit = governor.allocationAdmission();
   std::unique_ptr<ResidentModel> target;
+  const bool quantizeTrunk = resources.weights == model::gguf::Float16Weights::Q8_0;
+  const bool q8Trunk = quantizeTrunk || ResidentModel::trunkIsQ8(resources.modelRoot / "target");
+  const auto draftPath = resources.modelRoot / "draft";
+  const std::optional<std::filesystem::path> draftDir =
+      std::filesystem::is_directory(draftPath) ? std::optional{draftPath} : std::nullopt;
+  const bool externalDraft = draftDir.has_value();
+  const bool hasVision = core.maxImagePatches != 0;
+  ResidentModel::ExpertStreaming expertStreaming{};
+  const uint64_t residentBytes = ResidentModel::requiredBytes(context, lanes, q8Trunk, 0, externalDraft, hasVision);
+  const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes();
+  const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes();
+  const uint64_t charged = governor.snapshot().chargedBytes;
+  const uint64_t budget = limit > charged ? limit - charged : 0;
+  switch (resources.expertMemory.mode) {
+    case StreamedSetting::Mode::Off:
+      break;
+    case StreamedSetting::Mode::Size:
+    case StreamedSetting::Mode::Loaded:
+      if (resources.expertMemory.bytes < minExperts)
+        throw UsageError("--expert-memory needs at least " + std::to_string((minExperts + (1ULL << 20) - 1) >> 20) +
+                         " MiB for " + std::string(ResidentModel::family));
+      if (resources.expertMemory.bytes < allExperts)
+        expertStreaming = {.memoryBytes = resources.expertMemory.bytes, .floorBytes = resources.expertMemory.bytes};
+      break;
+    case StreamedSetting::Mode::Auto:
+      if (residentBytes > budget) {
+        const uint64_t nonExpert = ResidentModel::nonExpertBytes(context, lanes, q8Trunk, externalDraft, hasVision);
+        if (budget < nonExpert + minExperts)
+          throw UsageError("resident target needs at least " + std::to_string((nonExpert + minExperts) >> 20) +
+                           " MiB with streamed experts (budget " + std::to_string(budget >> 20) + " MiB)");
+        expertStreaming = {.memoryBytes = std::min(budget - nonExpert, allExperts), .floorBytes = 0};
+      }
+      break;
+  }
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
   {
     MemoryGovernor::Scope start(governor, claim);
-    const auto bytes = ResidentModel::requiredBytes(context);
+    const uint64_t startupExpertBytes =
+        expertStreaming.memoryBytes
+            ? (expertStreaming.floorBytes
+                   ? expertStreaming.floorBytes
+                   : std::clamp(static_cast<uint64_t>(double(expertStreaming.memoryBytes) * model::kExpertFloorShare),
+                                minExperts, expertStreaming.memoryBytes))
+            : 0;
+    const auto bytes =
+        ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft, hasVision);
     const auto result = admit(bytes, [&] {
-      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches, admit);
+      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
+                                               lanes, quantizeTrunk, expertStreaming, draftDir, admit);
     });
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
                        metal::allocationFailureName(result.failure));
+    while (const auto stats = target->expertStoreStats()) {
+      if (!stats->growUnitBytes) break;
+      if (!target->growExpertChunk(admit)) break;
+    }
   }
   KvPool pool(*target, target->pageCount());
   std::optional<ResidentCache> store;
@@ -351,6 +399,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
     store.emplace(resources, *target, pool);
   }
   governor.ledger().close(claim);
+  for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
   auto &cache = *store->cache;
   // Also retain a rolling recovery point during long or cancelled prefills.
   core.prefillCheckpointTokens = 32768;
@@ -359,6 +408,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   connectToGovernor(core, governor);
   protocol::ProtocolLimits limits;
   limits.imagePatchPixels = core.imagePatchPixels;
+  limits.imageRowSeparators = ResidentModel::imageRowSeparators;
   limits.maxPromptTokens = limits.maxLogicalOutputTokens = context;
   NativeRuntime loop(config.nativeLoop, cache, *target, transport.outputSink(), limits);
   MemoryControl control(governor, backend, loop);
@@ -375,12 +425,13 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                               .pipelinesCreatedWhileServing = backend.pipelinesCreatedWhileServing(),
                               .memoryGovernor = governor.snapshot(),
                               .thermalState = queryThermalState(),
-                              .loopMaxTickMilliseconds = transport.maxTickMilliseconds()});
+                              .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
+                              .streamedExperts = target->expertStoreStats()});
   });
   store->session.beginServing();
   backend.beginServing();
   transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });
-  loop.announceReady({.maxConcurrentRequests = 1, .maxContextTokens = context, .vision = core.maxImagePatches != 0,
+  loop.announceReady({.maxConcurrentRequests = lanes, .maxContextTokens = context, .vision = core.maxImagePatches != 0,
                       .vocabularySize = core.vocabularySize, .stopTokens = {2}, .maskRows = 1});
   const auto exit = transport.run(loop);
   if (!loop.engineHealthy()) {

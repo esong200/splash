@@ -19,7 +19,8 @@ enum Preference {
     static let efforts = "efforts"
     /// The launch options set, by flag (`ServeSettings`).
     static let launchOptions = "launchOptions"
-    static let nanoCache = "nanoCache"
+    // Preserve existing Nano prompt cache settings under the same key.
+    static let nanoProfile = "nanoCache"
     /// The server and the download the app runs (`ChildRecord`), kept until they exit, to stop
     /// them on the next launch should the app quit without stopping them.
     static let serverPID = "serverPID"
@@ -53,24 +54,25 @@ struct ServeSettings: Equatable {
     /// (`Server.problem`).
     var takesWeights = false
 
-    // Keep the full Nano cache profile apart, including its own defaults.
+    // Keep Nano's cache and execution settings apart. No explicit weights,
+    // expert or concurrency flag means Original, Auto and 4 respectively.
     // For a local path, the launch chooses a profile after verifying the family.
     static let nanoDefaults = ["--sparse-kv-memory": "8G", "--max-cache-disk": "32G", "--persistent-cache": "true"]
-    var nanoCache = nanoDefaults
-    var usesNanoCache = false
+    var nanoProfile = nanoDefaults
+    var usesNanoProfile = false
 
     func showing(_ family: ModelFamily) -> Self {
         var settings = self
-        settings.usesNanoCache = family.isNano
+        settings.usesNanoProfile = family.isNano
         return settings
     }
 
     subscript(flag: String, nano nano: Bool) -> String? {
-        get { nano && LaunchOption.nanoFlags.contains(flag) ? nanoCache[flag] : values[flag] }
+        get { nano && LaunchOption.nanoFlags.contains(flag) ? nanoProfile[flag] : values[flag] }
         set {
             if nano && LaunchOption.nanoFlags.contains(flag) {
                 // The default item of a size menu sets nil. A switch set to nil is off.
-                nanoCache[flag] = newValue ?? (flag == "--persistent-cache" ? nil : Self.nanoDefaults[flag])
+                nanoProfile[flag] = newValue ?? (flag == "--persistent-cache" ? nil : Self.nanoDefaults[flag])
             } else {
                 values[flag] = newValue
             }
@@ -89,8 +91,8 @@ struct ServeSettings: Equatable {
     var passedProjector: String? { textOnly ? nil : projector }
 
     subscript(flag: String) -> String? {
-        get { self[flag, nano: usesNanoCache] }
-        set { self[flag, nano: usesNanoCache] = newValue }
+        get { self[flag, nano: usesNanoProfile] }
+        set { self[flag, nano: usesNanoProfile] = newValue }
     }
 
     var port: Int { values["--port"].flatMap(Int.init) ?? Self.defaultPort }
@@ -101,8 +103,8 @@ struct ServeSettings: Equatable {
         var kept = defaults.dictionary(forKey: Preference.launchOptions) as? [String: String] ?? [:]
         if kept["--strict-thinking"] == "true" { kept["--strict-thinking"] = "on" }
         var settings = ServeSettings(values: kept.filter { flag, value in LaunchOption.all.contains { $0.flag == flag && $0.accepts(value) } })
-        if let profile = defaults.dictionary(forKey: Preference.nanoCache) as? [String: String] {
-            for option in LaunchOption.nanoCache {
+        if let profile = defaults.dictionary(forKey: Preference.nanoProfile) as? [String: String] {
+            for option in LaunchOption.nanoProfileOptions {
                 let value = profile[option.flag].flatMap { option.accepts($0) ? $0 : nil }
                 settings[option.flag, nano: true] = value
             }
@@ -113,7 +115,7 @@ struct ServeSettings: Equatable {
     /// Keeps the options in UserDefaults; the key is kept apart.
     func save(_ defaults: UserDefaults) {
         defaults.set(values, forKey: Preference.launchOptions)
-        defaults.set(nanoCache, forKey: Preference.nanoCache)
+        defaults.set(nanoProfile, forKey: Preference.nanoProfile)
     }
 
     var localFiles: [String] {
@@ -136,7 +138,7 @@ struct ServeSettings: Equatable {
             : ["--model", model] + componentArguments
         var arguments = ["serve"] + source + ["--port", String(port), "--offline"]
         if let chatTemplate { arguments += ["--chat-template-file", chatTemplate] }
-        for option in LaunchOption.options(nano: usesNanoCache) where option.flag != "--port" && option.applies(self) {
+        for option in LaunchOption.options(nano: usesNanoProfile) where option.flag != "--port" && option.applies(self) {
             arguments += option.arguments(self[option.flag])
         }
         // The name the API address gives other devices (`address`), which the server then accepts.
@@ -208,9 +210,15 @@ struct ServeSettings: Equatable {
     /// (`ModelFamily.takes`), whose values stay kept for a model that does, and the ones set to
     /// the family's own default (`ModelFamily.standard`), which a start need not pass.
     func usable(by family: ModelFamily) -> ServeSettings {
-        ServeSettings(values: values.filter { family.takes($0.key, $0.value) && family.standard($0.key) != $0.value },
-                      apiKey: apiKey, projector: projector, draft: draft, lora: lora, chatTemplate: chatTemplate,
-                      nanoCache: nanoCache, usesNanoCache: family.isNano)
+        let shared = values.filter { flag, value in
+            !(family.isNano && LaunchOption.nanoFlags.contains(flag))
+                && family.takes(flag, value) && family.standard(flag) != value
+        }
+        // Filter the launch copy only. A model without quantizable weights
+        // must not receive Auto saved for a different Nano checkpoint.
+        let profile = family.isNano ? nanoProfile.filter { family.takes($0.key, $0.value) } : nanoProfile
+        return ServeSettings(values: shared, apiKey: apiKey, projector: projector, draft: draft, lora: lora,
+                             chatTemplate: chatTemplate, nanoProfile: profile, usesNanoProfile: family.isNano)
     }
 
     /// When a selection has no record, let serve prepare it unless the family can change
@@ -218,7 +226,7 @@ struct ServeSettings: Equatable {
     func needsLocalPreparation(_ families: some Sequence<ModelFamily>) -> Bool {
         let unknown = ModelFamily.unknown.weights(quantizable: nil)
         return self[ModelFamily.effort] != nil || usable(by: unknown).values != values
-            || families.contains { usable(by: $0).values != values }
+            || families.contains { ($0.isNano && nanoProfile != Self.nanoDefaults) || usable(by: $0).values != values }
     }
 
     /// These options with the ones a model of `family` can use, those the card shows, back at their
@@ -226,7 +234,7 @@ struct ServeSettings: Equatable {
     /// which is no default's to replace.
     func defaults(for family: ModelFamily) -> ServeSettings {
         let kept = values.filter { !family.uses($0.key) || (family.isNano && LaunchOption.nanoFlags.contains($0.key)) }
-        return ServeSettings(values: kept, apiKey: apiKey, nanoCache: family.isNano ? Self.nanoDefaults : nanoCache)
+        return ServeSettings(values: kept, apiKey: apiKey, nanoProfile: family.isNano ? Self.nanoDefaults : nanoProfile)
     }
 
     /// Whether a model of `family` started with these options would start otherwise with `other`.
@@ -549,9 +557,10 @@ extension LaunchOption {
             kind: .choice(standard: "32 GB", choices: [("0", "Off"), ("16G", "16 GB"), ("32G", "32 GB"), ("64G", "64 GB")],
                           custom: size(example: "32G", positive: true))),
     ] + cache.filter { $0.flag != "--max-cache-disk" }
-    static let nanoFlags = Set(nanoCache.map(\.flag))
-    private static let nanoOptions = main + memory.filter { !nanoFlags.contains($0.flag) }
+    static let nanoFlags = Set(nanoCache.map(\.flag)).union(["--weights", "--expert-memory", "--max-concurrent-requests"])
+    private static let nanoOptions = main + memory.filter { $0.flag != "--sparse-kv-memory" }
         + nanoCache + inference + network + api + requests
+    static let nanoProfileOptions = nanoOptions.filter { nanoFlags.contains($0.flag) }
 
     static func options(nano: Bool) -> [LaunchOption] { nano ? nanoOptions : all }
 
