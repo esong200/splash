@@ -36,6 +36,8 @@ struct WeightResidencyConfig final {
   // --idle-release: infinite with `off`, when only a release request frees
   // them.
   double idleReleaseMilliseconds = std::numeric_limits<double>::infinity();
+  // A bounded RAM-only cache can keep its checkpoints across an idle timer.
+  bool keepIdlePrefixes = false;
 };
 
 // The weights' release and restore, on the engine's clock. A restore takes
@@ -49,6 +51,7 @@ public:
   explicit WeightResidency(WeightResidencyConfig config);
   // Neither released nor being restored.
   [[nodiscard]] bool held() const noexcept;
+  [[nodiscard]] bool drainCache() const noexcept { return !keepPrefixes_ && !held() && !restoring(); }
   // From the first restore() after a release until the restore ends.
   [[nodiscard]] bool restoring() const noexcept { return restoringSince_.has_value(); }
   // A part taken back is still being written on its thread, which calls the
@@ -93,6 +96,7 @@ private:
   std::optional<double> refusedSince_;
   // A request waiting for this restore failed at its resource wait limit.
   bool waiterFailed_ = false;
+  bool keepPrefixes_ = false;
   uint64_t restores_ = 0, failures_ = 0;
 };
 

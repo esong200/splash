@@ -20,6 +20,7 @@ bool WeightResidency::held() const noexcept {
 }
 
 WeightResidency::Step WeightResidency::restore(double now) {
+  keepPrefixes_ = false;
   if (!restoringSince_)
     restoringSince_ = now;
   bool restored = false;
@@ -61,9 +62,12 @@ void WeightResidency::abandon() {
 }
 
 bool WeightResidency::release(double now, bool engineIdle, bool idleOnly) {
+  // An explicit release can follow an automatic one while weights are still out.
+  if (engineIdle && !idleOnly) keepPrefixes_ = false;
   if (!held() || !engineIdle || (idleOnly && now - idleSince_ < config_.idleReleaseMilliseconds))
     return false;
   config_.weights->release();
+  keepPrefixes_ = idleOnly && config_.keepIdlePrefixes;
   if (idleOnly)
     logLine("Weights released after ", config_.idleReleaseMilliseconds / 1000.0,
             " s without a request; the next request restores them");

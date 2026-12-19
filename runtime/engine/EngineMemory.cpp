@@ -1438,7 +1438,7 @@ void Engine::collectLandings(double) {
   }
   spillLanded(true);
   governor().ledger().setLanes(laneDemandBytes(), highestLanePriority());
-  governor().setReleased(weights_ && idle() && !weights_->held() && !weights_->restoring());
+  governor().setReleased(weights_ && idle() && weights_->drainCache());
   // A host pass may spare the last paid reply until a request arrives.
   if (idleReply_) {
     if (idle() && (!weights_ || weights_->held()) && governor().canKeepIdleReply(idleReply_->bytes) &&

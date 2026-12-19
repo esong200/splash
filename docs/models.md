@@ -205,8 +205,10 @@ run `.venv/bin/python dev/tools/nano_prefix.py --port 18133 --seed-disk build/se
 stop the server cleanly, start it again with the same settings and repeat
 the test with `--check-disk` in place of `--seed-disk`.
 
-The idle timer can release weights while cached pages are still in use.
-Splash retains those pages until the cache releases them. After a change
+When the idle timer releases weights, Nano can restore saved prefixes from
+SSD. In RAM-only mode it keeps the pages and recurrent checkpoints within
+the idle RAM budget. Host memory pressure can still reclaim them. An explicit
+`POST /v1/memory/release` also requests cache eviction. After a change
 to the checkpoint, loaded precision, predictor, projector or storage layout,
 Splash starts a separate cache. To exercise the idle timer on an isolated
 server, launch it with `--idle-release 5s` and run

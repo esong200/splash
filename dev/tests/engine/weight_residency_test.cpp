@@ -79,6 +79,30 @@ void testReleaseOnlyHeldWeightsOfAnIdleEngine() {
           "a release request did not release held weights at once");
 }
 
+void testBoundedRamPrefixSurvivesTimerOnly() {
+  for (bool keep : {false, true}) {
+    Weights weights;
+    WeightResidency residency({.weights = &weights, .admit = test::admitAll,
+                               .idleReleaseMilliseconds = 1000.0, .keepIdlePrefixes = keep});
+    require(!residency.drainCache(), "held weights drained the cache");
+    require(residency.release(1000.0, true, true) && weights.released(), "timer kept the weights");
+    require(residency.drainCache() == !keep, "timer ignored prefix retention");
+    require(!residency.release(2000.0, true, true) && residency.drainCache() == !keep,
+            "a repeated timer pass changed retention");
+    require(!residency.release(2001.0, true, false) && residency.drainCache(),
+            "explicit release after timer did not surrender the cache");
+    while (!residency.held()) {
+      static_cast<void>(residency.restore(2100.0));
+      require(!residency.drainCache(), "a restore kept draining the cache");
+    }
+    require(residency.release(3100.0, true, true) && residency.drainCache() == !keep,
+            "timer failed to resume the configured policy");
+    static_cast<void>(residency.restore(3200.0));
+    residency.abandon();
+    require(residency.drainCache(), "an abandoned restore kept the cache");
+  }
+}
+
 // A restore takes back an image a call: Progress, Progress, then Restored,
 // which counts it and begins an idle period; the snapshot follows it.
 void testRestoreTakesBackAPartACall() {
@@ -221,6 +245,7 @@ int main(int argc, char **argv) {
   static constexpr test::TestCase kTests[] = {
       {"testResidencyNeedsItsWeightsAndAdmission", testResidencyNeedsItsWeightsAndAdmission},
       {"testReleaseOnlyHeldWeightsOfAnIdleEngine", testReleaseOnlyHeldWeightsOfAnIdleEngine},
+      {"testBoundedRamPrefixSurvivesTimerOnly", testBoundedRamPrefixSurvivesTimerOnly},
       {"testRestoreTakesBackAPartACall", testRestoreTakesBackAPartACall},
       {"testARefusedRestoreGivesTheFailure", testARefusedRestoreGivesTheFailure},
       {"testTheStorePartComesBackInOneAdmissionAfterTheImages",

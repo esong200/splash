@@ -404,7 +404,11 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   // Also retain a rolling recovery point during long or cancelled prefills.
   core.prefillCheckpointTokens = 32768;
   core.vocabularySize = ResidentModel::vocabulary;
-  core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000};
+  // A timer must not discard the only copy of Nano's recurrent checkpoints.
+  // Host pressure and the configured RAM limit still evict them normally.
+  core.weights = WeightResidencyConfig{.weights = &target->weightMemory(), .admit = admit,
+                                       .idleReleaseMilliseconds = resources.idleReleaseSeconds * 1000,
+                                       .keepIdlePrefixes = !store->tier};
   connectToGovernor(core, governor);
   protocol::ProtocolLimits limits;
   limits.imagePatchPixels = core.imagePatchPixels;
