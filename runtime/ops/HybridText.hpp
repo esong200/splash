@@ -74,13 +74,6 @@ struct SparseWeights final {
   TextMatrix kvIndexK{}, qHeads{};
 };
 
-// A contiguous run of projected image embeddings, relative to the first
-// pair in this predictor cache update. Separators are ordinary token IDs.
-struct PredictionImage final {
-  uint32_t first, count;
-  metal::MetalBuffer embeddings;
-};
-
 struct PredictionWeights final {
   metal::MetalBuffer normE, normH;
   TextMatrix projection;
@@ -145,16 +138,13 @@ public:
                  std::span<const AttentionLane> lanes, SparsePass pass = SparsePass::Target) const;
   void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
                const metal::MetalBuffer &ids, const metal::MetalBuffer &embedding, const metal::MetalBuffer &hidden,
-               uint32_t offset, uint32_t rows, bool cacheOnly,
-               std::span<const PredictionImage> images = {}) const;
+               uint32_t offset, uint32_t rows, bool cacheOnly) const;
   void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
                const metal::MetalBuffer &ids, const metal::MetalBuffer &embedding, const metal::MetalBuffer &hidden,
-               std::span<const AttentionLane> lanes, bool cacheOnly,
-               std::span<const PredictionImage> images = {}) const;
+               std::span<const AttentionLane> lanes, bool cacheOnly) const;
   void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
                const metal::MetalBuffer &ids, const TextMatrix &embedding, const metal::MetalBuffer &hidden,
-               std::span<const AttentionLane> lanes, bool cacheOnly,
-               std::span<const PredictionImage> images = {}) const;
+               std::span<const AttentionLane> lanes, bool cacheOnly) const;
   void propose(metal::CommandGraph &graph, const DraftHeadMatrix &head, const metal::MetalBuffer &id,
                uint32_t allowMask = TEXT_ALLOW_ALL, float invTemperature = 0.0f, uint64_t seed = 0,
                const metal::MetalBuffer &draftLogits = {}) const;

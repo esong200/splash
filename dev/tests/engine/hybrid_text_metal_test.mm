@@ -36,40 +36,6 @@ MetalBuffer zeros(MetalBackend &backend, uint64_t bytes) {
 
 uint16_t *bits(MetalBuffer b) { return static_cast<uint16_t *>(b.contents()); }
 
-// Two separated visual runs, including one clipped at the start of a
-// chunk. Compare with direct prediction_pair lookups of the same vectors.
-// Every hidden half and every text and separator pair must survive unchanged.
-void predictionImages(MetalBackend &backend) {
-  constexpr uint32_t rows = 7, width = WIDE_WIDTH, bytes = 2 * width;
-  const auto ids = zeros(backend, rows * 4);
-  const auto referenceIds = zeros(backend, rows * 4);
-  const auto table = sharedBuffer(backend, (rows + 1) * bytes);
-  const auto hidden = sharedBuffer(backend, rows * bytes);
-  const auto normE = sharedBuffer(backend, bytes);
-  const auto normH = sharedBuffer(backend, bytes);
-  const auto pairs = sharedBuffer(backend, rows * 2 * bytes);
-  const auto reference = sharedBuffer(backend, rows * 2 * bytes);
-  std::mt19937 rng(812);
-  for (const auto &b : {table, hidden, normE, normH})
-    for (uint32_t i = 0; i < b.sizeBytes() / 2; ++i)
-      bits(b)[i] = roundBfloat16((static_cast<int>(rng() % 201) - 100) * 0.02f);
-  for (uint32_t r = 0; r < rows; ++r) {
-    const bool image = r < 2 || r == 4 || r == 5;
-    static_cast<uint32_t *>(ids.contents())[r] = image ? rows : r;
-    static_cast<uint32_t *>(referenceIds.contents())[r] = r;
-  }
-  CommandGraph graph;
-  graph.add("prediction_pair", {referenceIds, table, hidden, normE, normH, reference}, {2, rows, 1});
-  graph.add("prediction_pair", {ids, table, hidden, normE, normH, pairs}, {2, rows, 1});
-  for (uint32_t first : {0u, 4u}) {
-    const auto pixels = backend.view(table, first * bytes, 2 * bytes);
-    graph.add("prediction_image", {pixels, normE, pairs}, first, {2, 1, 1});
-  }
-  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-  require(std::equal(bits(pairs), bits(pairs) + rows * 2 * width, bits(reference)),
-          "prediction image changed a text, separator, hidden or visual embedding");
-}
-
 // The first token after a shared prefix belongs to a new physical page
 // even though its predictor row is logically the last row of the prefix.
 void predictorPageBoundary(MetalBackend &backend) {
@@ -2073,7 +2039,6 @@ int main(int argc, char **argv) {
       require(used <= (1536ULL << 20), "wide Nano scratch no longer fits 1.5 GiB");
       std::cout << "wide workspace " << (used >> 20) << " MiB\n";
     }
-    predictionImages(backend);
     predictorPageBoundary(backend);
     pagedAttention(backend);
     groupedExperts(backend);
@@ -2092,7 +2057,7 @@ int main(int argc, char **argv) {
     // marks that backend unhealthy. Keep it separate from other commands.
     MetalBackend streamedBackend(argv[1]);
     streamedExperts(streamedBackend);
-    std::cout << "prediction images, paged attention, grouped experts, projections, multi-request, "
+    std::cout << "predictor page boundary, paged attention, grouped experts, projections, multi-request, "
                  "and streamed experts passed\n";
     return 0;
   } catch (const std::exception &error) {

@@ -185,15 +185,18 @@ unified memory. Choose a private **Folder** because cache files can
 contain sensitive prompt data. Nano keeps separate checkpoint directories
 under `nemo/` there.
 
-A plain Nano CLI launch uses RAM only. To match the app defaults, add
+A plain Nano CLI launch uses the native RAM checkpoint slots, with room
+for eight states or twice the number of concurrent requests, whichever
+is larger. An explicit RAM or SSD budget selects pooled buffers managed
+by the memory governor. To match the app defaults, add
 `--sparse-kv-memory 8G --max-cache-disk 32G --persistent-cache` to the
 command above. Optionally add `--cache-dir "$HOME/Library/Caches/Splash/prefix-cache"`.
 See [SSD cache](server.md#ssd-cache) for write limits and scheduling.
 
 Nano automatically reuses matching prompt prefixes. A checkpoint
 pairs the cached KV pages with the recurrent state and predictor readout
-(about 27 MiB extra per checkpoint). The engine saves the last full page
-before the generation prompt and a rolling checkpoint during long prefills.
+(about 27 MiB extra per checkpoint). Nano saves checkpoints at shared
+prompt boundaries and the last full page before the generation prompt.
 A follow-up processes the suffix from the latest matching checkpoint. Images
 fully covered by that checkpoint skip vision encoding. Changing an image or
 an earlier message limits reuse to the common prefix. Reuse after a restart
@@ -234,13 +237,17 @@ streaming.
 The built-in predictor adapts its depth up to three tokens. It uses a
 draft-only Q4 copy of the LM head. Prompt lookup can copy up to seven
 matching tokens. The target verifies proposals and retains the recurrent
-state of the accepted prefix. Image prompts use the projected Pixtral
-embeddings in both the target and predictor, retaining text embeddings for
-row separators. Grammar constraints or a one-token limit disable proposals.
+state of the accepted prefix. The target encodes images with Pixtral
+during prefill. The predictor pairs the target readout with the next
+token embedding, and drafting remains available after image turns. Grammar
+constraints or a one-token limit disable proposals.
 
-The server uses Tekken v15 for chat and tool history. Direct answers and
-greedy decoding are the defaults. Set `reasoning_effort` to `low`, `high`
-or `max` for reasoning. Images use a 14-pixel patch grid with 2×2 merging,
+The server uses Tekken v15 for chat and tool history. It preserves earlier
+assistant reasoning supplied by the client, including turns with no visible
+answer. Editor-specific handling applies only after a validation failure.
+Direct answers and greedy decoding are the defaults. Set
+`reasoning_effort` to `low`, `high` or `max` for reasoning. Images use
+a 14-pixel patch grid with 2×2 merging,
 a 1,540-pixel long-side limit and one separator per merged row. Resizing uses
 Pillow's box filter and 8-bit RGB on the wire, so pixels can differ from the
 reference's floating-point area interpolation.

@@ -401,8 +401,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   governor.ledger().close(claim);
   for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
   auto &cache = *store->cache;
-  // Also retain a rolling recovery point during long or cancelled prefills.
-  core.prefillCheckpointTokens = 32768;
+  core.prefillCheckpointTokens = 0;
   core.vocabularySize = ResidentModel::vocabulary;
   // A timer must not discard the only copy of Nano's recurrent checkpoints.
   // Host pressure and the configured RAM limit still evict them normally.

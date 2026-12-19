@@ -1469,6 +1469,8 @@ void RuntimeResources::adoptPersistentCache() {
 
 ResidentCache::ResidentCache(const RuntimeResourcesConfig &config, model::ResidentDecoder &target, KvPool &pool) {
   const auto quota = config.cacheDisk.automatic ? kAutomaticCacheDiskBytes : config.cacheDisk.bytes;
+  const bool managed = quota || config.sparseKvMemory.has_value();
+  if (managed) target.useManagedCheckpoints();
   using Tier = BasicKvPageTier<model::NemoChonk>;
   DiskTier disk;
   Tier *pages = nullptr;
@@ -1495,7 +1497,7 @@ ResidentCache::ResidentCache(const RuntimeResourcesConfig &config, model::Reside
   }
   cache = std::make_unique<Cache>(pool, pages, pages ? disk.budget : nullptr);
   cache->sparseHistory(config.cacheHistorySpacingTokens);
-  cache->idlePrefixLimit(config.sparseKvMemory.value_or(uint64_t{8} << 30), target);
+  if (managed) cache->idlePrefixLimit(config.sparseKvMemory.value_or(uint64_t{8} << 30), target);
   if (space) cache->setDiskMeasure([this] { space->measure(); });
   if (!pages && quota) cache->setDiskOff(disk.offReason.empty() ? "KV storage unavailable" : disk.offReason);
   adoptCache(files, *cache, pages, [&target](const auto &record, uint32_t tokens) {

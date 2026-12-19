@@ -118,17 +118,33 @@ private:
   bool committed_ = false;
 };
 
-// Owned first by the command's reservation and then by the prefix cache.
-// A cancelled command or evicted state returns the same allocation for
-// reuse. Only the engine's governor releases pooled buffers.
+struct NemoStateSlot final {
+  NemoStateSlot(uint64_t size, std::shared_ptr<std::atomic<uint32_t>> counter)
+      : bytes(size), live(std::move(counter)) {
+    live->fetch_add(1, std::memory_order_relaxed);
+  }
+  ~NemoStateSlot() { live->fetch_sub(1, std::memory_order_relaxed); }
+  NemoStateSlot(const NemoStateSlot &) = delete;
+  NemoStateSlot &operator=(const NemoStateSlot &) = delete;
+
+  std::vector<uint8_t> bytes;
+  std::shared_ptr<std::atomic<uint32_t>> live;
+};
+
+// The same reservation becomes the cached state in both modes. A host slot
+// frees its bytes on eviction. A managed slot returns its buffer to the pool.
 class Checkpoint final : public StateReservation, public CompositeState {
 public:
+  Checkpoint(uint64_t size, const std::shared_ptr<std::atomic<uint32_t>> &live)
+      : host_(std::in_place, size, live) {}
   Checkpoint(std::shared_ptr<std::vector<metal::MetalBuffer>> pool, metal::MetalBuffer buffer,
              std::shared_ptr<NanoStateStorage> storage)
       : pool_(std::move(pool)), buffer_(std::move(buffer)), storage_(std::move(storage)) {}
-  ~Checkpoint() override { pool_->push_back(std::move(buffer_)); }
+  ~Checkpoint() override {
+    if (pool_) pool_->push_back(std::move(buffer_));
+  }
 
-  uint64_t bytes() const noexcept override { return buffer_.allocatedBytes(); }
+  uint64_t bytes() const noexcept override { return host_ ? host_->bytes.size() : buffer_.allocatedBytes(); }
   bool writable() const noexcept override { return storage_ != nullptr; }
   bool canOffload() const noexcept override { return storage_ && storage_->file->takesWrite(); }
   std::unique_ptr<StateOffload> persist(std::function<void()> completion) const override {
@@ -141,14 +157,17 @@ public:
     });
   }
   void save(const NemoChonk &model, uint32_t lane) {
+    if (host_) return model.captureState(lane, host_->bytes);
     model.captureState(lane, {static_cast<uint8_t *>(buffer_.contents()), buffer_.sizeBytes()});
   }
   void restore(NemoChonk &model, uint32_t lane, uint32_t tokens) const {
+    if (host_) return model.restoreState(lane, tokens, host_->bytes, model.hasPredictor());
     model.restoreState(lane, tokens, {static_cast<const uint8_t *>(buffer_.contents()), buffer_.sizeBytes()},
                        model.hasPredictor());
   }
 
 private:
+  std::optional<NemoStateSlot> host_;
   std::shared_ptr<std::vector<metal::MetalBuffer>> pool_;
   metal::MetalBuffer buffer_;
   std::shared_ptr<NanoStateStorage> storage_;
@@ -670,6 +689,8 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
     : lanes_(lanes),
       commandRows_(std::clamp(context, 32u, expertStreaming.memoryBytes ? kStreamedRows : kRows)),
       pages_(NemoChonk::poolPageCount(context, lanes)),
+      maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
+      liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
       model_(backend, directory, context, commandRows_, imagePatches, lanes, quantizeTrunk, expertStreaming,
              std::move(draftDirectory)),
       backend_(backend), admit_(std::move(admit)), laneOwner_(lanes) {
@@ -809,6 +830,13 @@ std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t id, uint32_
 std::shared_ptr<StateReservation> ResidentDecoder::reserveState(uint64_t id, uint32_t tokens,
                                                                 metal::AllocationFailure &refusal) {
   static_cast<void>(laneFor(id));
+  if (liveStates_) {
+    if (liveStates_->load(std::memory_order_relaxed) >= maxCachedStates_) {
+      refusal = metal::AllocationFailure::EngineBudget;
+      return {};
+    }
+    return std::make_shared<Checkpoint>(model_.snapshotBytes(), liveStates_);
+  }
   if (!tokens || tokens > sequences_.at(id)->prefill)
     throw std::logic_error("invalid resident checkpoint");
   metal::MetalBuffer buffer;

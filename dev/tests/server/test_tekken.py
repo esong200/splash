@@ -6,6 +6,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from llguidance import LLMatcher
 
@@ -147,14 +148,46 @@ class TekkenTest(unittest.TestCase):
         user = dict(role="user", content="Look at the selected file.")
         retry = dict(role="user", content="Retry")
         baseline = self.prepare([system, user, retry], reasoning_effort="low")
-        for empty in (None, "", "  "):
+        for empty in (None, ""):
             with self.subTest(empty=empty):
-                placeholder = dict(
-                    role="assistant", content=empty, reasoning_content="hidden"
-                )
+                placeholder = dict(role="assistant", content=empty)
                 body = [system, user, placeholder, retry]
                 job = self.prepare(body, reasoning_effort="low")
                 self.assertEqual(list(job.prompt_tokens), list(baseline.prompt_tokens))
+
+    def test_valid_reasoning_only_history_needs_no_editor_repair(self):
+        primary = self.tokenizer.mistral
+        for field in ("reasoning_content", "reasoning"):
+            with (
+                self.subTest(field=field),
+                patch("server.tekken._agent_history") as repair,
+                patch.object(
+                    self.tokenizer._editor_mistral, "encode_chat_completion"
+                ) as fallback,
+                patch.object(
+                    primary,
+                    "encode_chat_completion",
+                    wraps=primary.encode_chat_completion,
+                ) as encode,
+            ):
+                job = self.prepare(
+                    [
+                        dict(role="user", content="Check"),
+                        dict(
+                            role="assistant",
+                            content=None,
+                            **{field: "Review the layout."},
+                        ),
+                        dict(role="user", content="Retry"),
+                    ]
+                )
+                encode.assert_called_once()
+                repair.assert_not_called()
+                fallback.assert_not_called()
+                self.assertIn(
+                    "[THINK]Review the layout.[/THINK]</s>[INST]Retry[/INST]",
+                    self.tokenizer.decode(list(job.prompt_tokens)),
+                )
 
     def test_agent_tool_metadata_and_history_preserve_names_and_arguments(self):
         name = "mcp_editor." + "workspace_" * 6 + "read_file"
@@ -173,6 +206,8 @@ class TekkenTest(unittest.TestCase):
         messages = [
             dict(role="system", content="You are an editor agent."),
             dict(role="user", content="Read the file."),
+            dict(role="assistant", content=None, reasoning_content="Find the path."),
+            dict(role="user", content="Continue."),
             dict(role="assistant", content=None, tool_calls=[call]),
             dict(role="tool", content="file contents", tool_call_id=call["id"]),
         ]
@@ -181,6 +216,7 @@ class TekkenTest(unittest.TestCase):
                 tool["function"]["name"] = call["function"]["name"] = n
                 job = self.prepare(messages, tools=[tool], reasoning_effort="low")
                 text = self.tokenizer.decode(list(job.prompt_tokens))
+                self.assertIn("[THINK]Find the path.[/THINK]", text)
                 self.assertIn("[TOOL_CALLS]" + n + "[ARGS]", text)
                 self.assertIn("app/main.py", text)
                 self.assertIn("file contents", text)
@@ -223,7 +259,9 @@ class TekkenTest(unittest.TestCase):
                     tool_calls=calls,
                 ),
                 dict(role="tool", tool_call_id=calls[0]["id"], content="file"),
-                dict(role="assistant", content=None, reasoning_content="failed retry"),
+                dict(
+                    role="assistant", content=None, reasoning_content="Check results."
+                ),
                 dict(role="user", content="Editor settings."),
                 dict(role="tool", tool_call_id=calls[1]["id"], content="passed"),
                 dict(role="developer", content="Context 42%."),
@@ -236,11 +274,12 @@ class TekkenTest(unittest.TestCase):
             "[TOOL_CALLS]mcp_editor.read[ARGS]{}"
             "[TOOL_CALLS]mcp_editor.check[ARGS]{}</s>"
             "[TOOL_RESULTS]file[/TOOL_RESULTS][TOOL_RESULTS]passed[/TOOL_RESULTS]"
+            "[THINK]Check results.[/THINK]</s>"
             "[INST]Editor settings.[/INST][SYSTEM_PROMPT]Context 42%.[/SYSTEM_PROMPT]"
             "[THINK]",
             text,
         )
-        self.assertNotIn("failed retry", text)
+        self.assertEqual(text.count("Check results."), 1)
 
     def test_malformed_tool_history_stays_private(self):
         first = dict(role="user", content="private text")

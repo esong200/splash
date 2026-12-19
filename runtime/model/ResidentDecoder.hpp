@@ -4,6 +4,7 @@
 #include "model/NemoChonk.hpp"
 #include "model/WeightMemory.hpp"
 
+#include <atomic>
 #include <unordered_map>
 
 namespace splash::model {
@@ -66,6 +67,9 @@ public:
   [[nodiscard]] ModelTelemetry telemetry() const noexcept { return telemetry_; }
   NemoChonk &nemo() noexcept { return model_; }
   uint64_t stateBytes() const noexcept { return model_.snapshotBytes(); }
+  // At startup an explicit cache budget selects pooled, governor-accounted
+  // buffers in place of the default bounded host slots.
+  void useManagedCheckpoints() { liveStates_.reset(); }
   void setStateFile(std::shared_ptr<SlotFile> file);
   std::shared_ptr<const CompositeState> adoptState(const SlotRecord &record, uint32_t tokens);
   WeightMemory &weightMemory() noexcept { return model_.weightMemory(); }
@@ -85,6 +89,8 @@ private:
   uint32_t lanes_;
   uint32_t commandRows_;
   uint32_t pages_;
+  uint32_t maxCachedStates_;
+  std::shared_ptr<std::atomic<uint32_t>> liveStates_;
   bool allocated_ = false;
   NemoChonk model_;
   metal::MetalBackend &backend_;

@@ -11,10 +11,10 @@ from mistral_common.exceptions import (
     InvalidMessageStructureException,
     InvalidToolException,
     InvalidToolMessageException,
+    InvalidToolSchemaException,
     MistralCommonException,
 )
 from mistral_common.protocol.instruct.messages import Roles
-from mistral_common.protocol.instruct.normalize import get_normalizer
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from mistral_common.protocol.instruct.validator import MistralRequestValidatorV15
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
@@ -37,24 +37,7 @@ def _placeholder(_chunk):
     return ImageEncoding(tokens=[10], image=np.empty(0))
 
 
-class _SplashValidator(MistralRequestValidatorV15):
-    """Keep v15's message and call ID checks, using Splash's tool contract."""
-
-    @staticmethod
-    def _check_name(name):
-        if not is_tag_name(name) or "[" in name or "]" in name:
-            raise InvalidToolException("Unsupported function name")
-
-    def _validate_function(self, function):
-        # normalize_tools already validates strict schemas. Other schemas
-        # describe a tool to the model and may contain editor-specific regexes
-        # or newer JSON Schema keywords that Draft 7 does not understand.
-        self._check_name(function.name)
-
-    def _validate_function_call(self, function_call):
-        # Long and namespaced names must match the declaration verbatim.
-        self._check_name(function_call.name)
-
+class _TekkenValidator(MistralRequestValidatorV15):
     def _validate_message_order(self, messages):
         # InstructTokenizerV15 encodes any SystemMessage in place as
         # [SYSTEM_PROMPT]...[/SYSTEM_PROMPT]. Allow later system turns after
@@ -90,22 +73,44 @@ class _SplashValidator(MistralRequestValidatorV15):
             previous = message
 
 
-def _agent_history(messages):
-    """Keep text reminders after the tool results they interrupt.
+class _EditorValidator(_TekkenValidator):
+    """Keep v15's message and call ID checks, using Splash's tool contract."""
 
-    Only move plain text within one complete call batch. Images stay in their
-    original order, and missing or mismatched results still reach validation.
+    @staticmethod
+    def _check_name(name):
+        if not is_tag_name(name) or "[" in name or "]" in name:
+            raise InvalidToolException("Unsupported function name")
+
+    def _validate_function(self, function):
+        # normalize_tools already validates strict schemas. Other schemas
+        # describe a tool to the model and may contain editor-specific regexes
+        # or newer JSON Schema keywords that Draft 7 does not understand.
+        self._check_name(function.name)
+
+    def _validate_function_call(self, function_call):
+        # Long and namespaced names must match the declaration verbatim.
+        self._check_name(function_call.name)
+
+
+def _agent_history(messages):
+    """Repair rejected editor retries without losing assistant reasoning.
+
+    A completed batch can put its tool results before an intervening text
+    reminder or reasoning-only turn. Images and system messages stay in place.
     """
     history = []
     pending = set()
     for item in messages:
         role = item["role"]
-        # Failed and thinking-only turns have no visible assistant payload.
         if (
             role == "assistant"
             and not item.get("tool_calls")
             and not item["content"].strip()
         ):
+            # Keep even whitespace if present. Only a completely empty
+            # retry has no representation in a valid Tekken conversation.
+            if item.get("reasoning_content") or item["content"]:
+                history.append(item)
             continue
         history.append(item)
         if role == "assistant" and item.get("tool_calls"):
@@ -160,8 +165,13 @@ class Tekken:
             raise ValueError("expected Tekken v15 with 1000 special tokens")
         self.mistral = MistralTokenizer(
             mistral.instruct_tokenizer,
-            _SplashValidator(mode=mistral.mode),
-            get_normalizer(tok.version, tok.model_settings_builder),
+            validator=_TekkenValidator(mode=mistral.mode),
+            request_normalizer=mistral._instruct_request_normalizer,
+        )
+        self._editor_mistral = MistralTokenizer(
+            mistral.instruct_tokenizer,
+            validator=_EditorValidator(mode=mistral.mode),
+            request_normalizer=mistral._instruct_request_normalizer,
         )
         self.mistral.instruct_tokenizer.image_encoder = _placeholder
         self.tok = tok
@@ -235,6 +245,21 @@ class Tekken:
     def status(self):
         return {"name": self.describe()}
 
+    def _encode_history(self, messages, tools, level):
+        request = ChatCompletionRequest.from_openai(
+            messages, tools=tools or None, reasoning_effort=level
+        )
+        try:
+            return self.mistral.encode_chat_completion(request).tokens
+        except (
+            InvalidFunctionCallException,
+            InvalidToolException,
+            InvalidToolSchemaException,
+        ):
+            # Validation precedes tokenization. Only rejected editor tools
+            # need the broader name and schema checks.
+            return self._editor_mistral.encode_chat_completion(request).tokens
+
     def render(self, prompt, deadline, turn_openings, add_generation_prompt, images):
         effort = prompt.template_effort or prompt.reasoning_effort or "none"
         thinking = (
@@ -273,11 +298,14 @@ class Tekken:
                         calls.append({**call, "function": function})
                     message["tool_calls"] = calls
                 messages.append(message)
-            messages = _agent_history(messages)
-            request = ChatCompletionRequest.from_openai(
-                messages, tools=prompt.tools or None, reasoning_effort=level
-            )
-            tokens = self.mistral.encode_chat_completion(request).tokens
+            try:
+                tokens = self._encode_history(messages, prompt.tools, level)
+            except (InvalidAssistantMessageException, InvalidMessageStructureException):
+                repaired = _agent_history(messages)
+                if repaired == messages:
+                    raise
+                messages = repaired
+                tokens = self._encode_history(messages, prompt.tools, level)
         except (MistralCommonException, ValueError, TypeError) as error:
             raise APIError(
                 400, _conversation_error(error), "invalid_messages"

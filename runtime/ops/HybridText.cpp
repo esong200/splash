@@ -756,23 +756,20 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
 
 void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
                          const MetalBuffer &ids, const MetalBuffer &embedding, const MetalBuffer &hidden,
-                         uint32_t offset, uint32_t rows, bool cacheOnly,
-                         std::span<const PredictionImage> images) const {
+                         uint32_t offset, uint32_t rows, bool cacheOnly) const {
   const AttentionLane single{0u, rows, offset, pages};
-  predict(graph, w, cache, ids, embedding, hidden, {&single, 1}, cacheOnly, images);
+  predict(graph, w, cache, ids, embedding, hidden, {&single, 1}, cacheOnly);
 }
 
 void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
                          const MetalBuffer &ids, const MetalBuffer &embedding, const MetalBuffer &hidden,
-                         std::span<const AttentionLane> lanes, bool cacheOnly,
-                         std::span<const PredictionImage> images) const {
-  predict(graph, w, cache, ids, TextMatrix{embedding, 262144u, WIDE_WIDTH, {}}, hidden, lanes, cacheOnly, images);
+                         std::span<const AttentionLane> lanes, bool cacheOnly) const {
+  predict(graph, w, cache, ids, TextMatrix{embedding, 262144u, WIDE_WIDTH, {}}, hidden, lanes, cacheOnly);
 }
 
 void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
                          const MetalBuffer &ids, const TextMatrix &embedding, const MetalBuffer &hidden,
-                         std::span<const AttentionLane> lanes, bool cacheOnly,
-                         std::span<const PredictionImage> images) const {
+                         std::span<const AttentionLane> lanes, bool cacheOnly) const {
   uint32_t rows = 0;
   for (const auto &lane : lanes) rows += lane.rows;
   if (!rows || rows > capacity_) throw std::invalid_argument("invalid prediction range");
@@ -788,14 +785,6 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
   } else {
     requireBytes(embedding.values, uint64_t{262144} * WIDE_WIDTH * 2, "prediction embeddings");
     graph.add("prediction_pair", {ids, embedding.values, hidden, w.normE, w.normH, expanded_}, {2, rows, 1});
-  }
-  // Only the embedding half of a pair is visual. Its hidden half already
-  // contains the target readout of the preceding position.
-  for (const auto &image : images) {
-    if (!cacheOnly || !image.count || image.first >= rows || image.count > rows - image.first)
-      throw std::invalid_argument("invalid prediction image range");
-    requireBytes(image.embeddings, uint64_t{image.count} * WIDE_WIDTH * 2, "prediction image embeddings");
-    graph.add("prediction_image", {image.embeddings, w.normE, expanded_}, image.first, {image.count, 1, 1});
   }
   project(graph, w.projection, expanded_, prediction, rows);
   auto norm = [&](MetalBuffer weight, MetalBuffer out) {

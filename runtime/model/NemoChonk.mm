@@ -2791,7 +2791,6 @@ struct NemoChonk::Impl final {
       }
     } else {
       std::vector<ops::AttentionLane> cacheLanes;
-      std::vector<ops::PredictionImage> predictionImages;
       cacheLanes.reserve(batch.size());
       auto *cacheMetaPtr = static_cast<uint32_t *>(packCacheMeta.contents());
       uint32_t cacheDstOff = 0;
@@ -2806,16 +2805,6 @@ struct NemoChonk::Impl final {
         cacheMetaPtr[idx * 4 + 1] = L.batchRowOffset;
         cacheMetaPtr[idx * 4 + 2] = count;
         cacheMetaPtr[idx * 4 + 3] = (skip << 31) | item.lane;
-        // Predictor rows pair the preceding readout with the next token.
-        // Preserve the pixel embeddings across chunk and packed lane boundaries.
-        for (const auto &image : L.images) {
-          const auto first = std::max(L.used + skip, image.offset);
-          const auto end = std::min(L.used + L.batchRows, image.offset + image.count);
-          if (first >= end) continue;
-          auto pixels = backend.view(image.embeddings, uint64_t{first - image.offset} * rowBytes,
-                                     uint64_t{end - first} * rowBytes);
-          predictionImages.push_back({cacheDstOff + (first - L.used - skip), end - first, pixels});
-        }
         cacheLanes.push_back({cacheDstOff, count, L.used + skip - 1, L.pages});
         cacheDstOff += count;
         maxCacheCount = std::max(maxCacheCount, count);
@@ -2824,7 +2813,7 @@ struct NemoChonk::Impl final {
         text.packMtpCacheRows(graph, targetIds, batchReadout, prevReadouts, packCacheMeta, mtpCacheTokens,
                               mtpCacheHidden, maxCacheCount, static_cast<uint32_t>(cacheLanes.size()));
         text.predict(graph, weights.predictor, history.back(), mtpCacheTokens, weights.embedding, mtpCacheHidden,
-                     cacheLanes, true, predictionImages);
+                     cacheLanes, true);
       }
     }
 
@@ -3068,7 +3057,7 @@ std::string NemoChonk::cacheNamespace() const {
   // Fingerprint the opened files, independent of transient resolution symlinks.
   // New layout: scaled FP8 predictor KV, packed lanes and optional DFlash window.
   std::ostringstream identity;
-  identity << "splash-nano-kv-v2-fp8-mtp-pixtral-gdp-v2\n" << impl_->paramsDigest << '\n'
+  identity << "splash-nano-kv-v3-fp8-mtp-tekken-gdp-v2\n" << impl_->paramsDigest << '\n'
            << kLayers << ' ' << kv::kPageTokens << ' ' << layout().payloadBytes() << ' ' << snapshotBytes()
            << " vision " << bool(impl_->encoder) << " mtp " << hasPredictor() << " q8 " << impl_->trunkConverted
            << " external " << hasExternalDraft() << ' ' << impl_->draftDigest << '\n';
